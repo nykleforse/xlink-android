@@ -138,6 +138,20 @@ New features and fixes:
 - *Delivered and read states are sent only after the encrypted message is durably saved in the local chat history.*
 - *The encrypted inbox is readable only by its recipient and is cleaned up server-side after seven days.*
 
+Version v3.0
+
+New features and fixes:
+
+- *Android version set to 3.0 (build 3000).*
+- *If the microphone or playback fails to start, the app releases audio resources, ends the call and shows an error.*
+- *Audio queued by a finished call stays out of the next call.*
+- *Updated server dependencies to address known vulnerabilities.*
+- *Calls and direct photo transfers renew temporary TURN credentials. The initiating device restarts ICE when both devices support it.*
+- *The Calm Graphite design updates the chat list, conversations, side menu, photo sign-in, PIN lock and call screens.*
+- *Chat text, timestamps and delivery indicators have more contrast. The message field grows to two lines, and action icons have larger touch targets and screen reader labels.*
+- *Full-width chat search distinguishes an empty chat list from a search with no matches and offers to add a new contact when you paste an unfamiliar ID.*
+- *Production APK signing and signed update manifests are enabled. If your installed build uses a different signing certificate, back up your data before reinstalling.*
+
 Next versions:
 
 - Add a new version chapter below this one.

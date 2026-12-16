@@ -27,8 +27,9 @@ Working doc for promoting X-link from GitHub-only beta to Play Store publication
 
 - [ ] Generate release keystore (`keytool -genkeypair -v -keystore xlink-release.jks -keyalg RSA -keysize 4096 -validity 10000 -alias xlink`)
 - [ ] Store keystore in a safe location off the repo (1Password / encrypted drive)
-- [ ] Add `xlink-release.jks` and its passwords to `local.properties` (do NOT commit)
-- [ ] Add a `release` signingConfig in `app/build.gradle.kts` that reads from `local.properties`
+- [x] Release builds require external `XLINK_RELEASE_*` Gradle properties or environment variables and never fall back to the debug key
+- [ ] Provision those four values in the local/CI secret store (do NOT commit them)
+- [ ] Generate the separate offline P-256 update-manifest key and configure only its public key as `XLINK_UPDATE_MANIFEST_PUBLIC_KEY_B64`
 - [ ] Enroll in **Play App Signing**: upload key stays local, Google manages signing key
 - [ ] Verify `./gradlew bundleRelease` produces a signed AAB
 
@@ -48,7 +49,8 @@ Working doc for promoting X-link from GitHub-only beta to Play Store publication
 
 - [ ] Hide BetaLogger behind `BuildConfig.DEBUG` (right now it triggers on any `versionName` containing `beta`)
 - [ ] Strip debug `Log.d(TAG, …)` calls from hot paths (or keep them — R8 strips most automatically)
-- [ ] **TURN credentials**: replace `BuildConfig.TURN_USERNAME` / `_PASSWORD` with a callable that issues short-lived creds. Hardcoded creds in the APK are decompilable.
+- [x] **TURN credentials in app code**: replaced static `BuildConfig` secrets with authenticated, short-lived `getTurnCredentials` bundles held only in memory.
+- [ ] **TURN production config**: set `TURN_PROVIDER=coturn-rest`, provision `TURN_SHARED_SECRET` with coturn's exact `static-auth-secret`, configure `TURN_URLS` and optional `TURN_TTL_SECONDS`, then validate the TTL/session policy and long relay calls through restrictive NAT (active peer connections do not yet refresh credentials or restart ICE).
 - [ ] **GitHub PAT**: confirm no token strings leaked into APK resources, code, or assets (only in our build scripts on disk; should be fine)
 - [ ] **Hardcoded Firebase project id** — public anyway, but verify rules cover anonymous abuse paths
 - [ ] Audit `firestore.rules` once more: `transfers/{id}` should also cap collection size per sender to prevent DOS
@@ -126,6 +128,6 @@ Working doc for promoting X-link from GitHub-only beta to Play Store publication
 **Current blockers (need decisions from you, not work):**
 - [ ] Real package id (need a domain)
 - [ ] Privacy-policy hosting (GitHub Pages OK?)
-- [ ] TURN credentials backend (cheapest: another Cloud Function that issues short-lived creds against a static secret)
+- [ ] TURN production secret/config and live relay verification (backend/client code is implemented locally)
 - [ ] Crash reporting yes/no
 - [ ] Localization scope (en/ru only?)

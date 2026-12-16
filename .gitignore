@@ -20,6 +20,7 @@ app/signing/
 # Firebase tooling
 firebase-debug.log
 firebase-debug.*.log
+firestore-debug.log
 functions/node_modules/
 node_modules/
 
@@ -30,3 +31,10 @@ node_modules/
 *.swp
 *.swo
 Thumbs.db
+
+# Graphify caches and machine-specific scratch files; keep the shared map outputs.
+graphify-out/cache/
+graphify-out/.graphify_*
+graphify-out/.session-baseline.json
+graphify-out/cost.json
+graphify-out/.needs_update

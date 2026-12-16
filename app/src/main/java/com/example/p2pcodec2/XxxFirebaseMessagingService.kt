@@ -6,36 +6,27 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.example.xxxlinkxxx.R
-import com.google.firebase.FirebaseApp
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.SetOptions
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import java.security.MessageDigest
+import java.security.SecureRandom
 import kotlin.math.absoluteValue
-
-internal fun notificationChatId(senderId: String, groupId: String?): String =
-    groupId?.takeIf { it.isNotBlank() } ?: senderId
+import org.json.JSONException
+import org.json.JSONObject
 
 class XxxFirebaseMessagingService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        val prefs = com.example.p2pcodec2.SecurePrefs.get(this)
+        val prefs = securePrefsOrNull() ?: return
         prefs.edit().putString(KEY_FCM_TOKEN, token).apply()
-        val localId = prefs.getString(KEY_LOCAL_ID, null)?.takeIf { it.isNotBlank() } ?: return
-        FirebaseApp.initializeApp(this)
-        FirebaseFirestore.getInstance().collection("users").document(localId).set(
-            mapOf(
-                "id" to localId,
-                "fcmToken" to token,
-                "fcmUpdatedAt" to System.currentTimeMillis()
-            ),
-            SetOptions.merge()
-        )
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
@@ -57,7 +48,7 @@ class XxxFirebaseMessagingService : FirebaseMessagingService() {
         // Suppress FCM-driven call notif when app is in foreground — the Firestore
         // listener already shows the in-app incoming-call screen with its own
         // ringtone. Double-firing causes two overlapping sounds.
-        if (isAppInForeground()) return
+        if (NotificationForegroundState.isForeground()) return
         val callerId = data["callerId"].orEmpty()
         val callerName = contactName(callerId)
         val intent = contentIntent()
@@ -81,16 +72,27 @@ class XxxFirebaseMessagingService : FirebaseMessagingService() {
         notificationManager().notify(NOTIFICATION_CALL_ID, notification)
     }
 
-    private fun isAppInForeground(): Boolean {
-        val prefs = com.example.p2pcodec2.SecurePrefs.get(this)
-        return prefs.getBoolean(KEY_APP_IN_FOREGROUND, false)
+    private fun showMessageNotification(data: Map<String, String>) {
+        val messageId = data["messageId"].orEmpty()
+        val traceId = pushTraceId(messageId)
+        if (traceId != null) Log.d(LOG_TAG, "Push received messageId=$traceId")
+        if (NotificationForegroundState.isForeground()) return
+
+        val prefs by lazy(LazyThreadSafetyMode.NONE) { securePrefsOrNull() }
+        val posted = messageDeduplicator.postIfNew(
+            key = messageNotificationKey(data["notificationEventId"], messageId),
+            elapsedMillis = SystemClock.elapsedRealtime(),
+            wallMillis = System.currentTimeMillis(),
+            readEncrypted = { readNotificationHistory(prefs) },
+            writeEncrypted = { writeNotificationHistory(prefs, it) },
+            post = { postMessageNotification(data, messageId) }
+        )
+        if (!posted && traceId != null) Log.d(LOG_TAG, "Push duplicate messageId=$traceId")
     }
 
-    private fun showMessageNotification(data: Map<String, String>) {
-        if (isAppInForeground()) return
+    private fun postMessageNotification(data: Map<String, String>, messageId: String) {
         val senderId = data["senderId"].orEmpty()
         val groupId = data["groupId"].orEmpty()
-        val messageId = data["messageId"].orEmpty()
         val openChatId = notificationChatId(senderId, groupId)
         val senderName = contactName(senderId).ifBlank { "New message" }
         val body = data["body"]?.takeIf { it.isNotBlank() } ?: "Encrypted message"
@@ -111,6 +113,39 @@ class XxxFirebaseMessagingService : FirebaseMessagingService() {
             .setAutoCancel(true)
             .build()
         notificationManager().notify((NOTIFICATION_MESSAGE_ID_BASE + openChatId.hashCode()).absoluteValue, notification)
+    }
+
+    private fun readNotificationHistory(prefs: SharedPreferences?): Map<String, Long>? {
+        if (prefs == null) return null
+        return try {
+            val encoded = prefs.getString(KEY_MESSAGE_NOTIFICATION_DEDUPE, null)
+            if (encoded.isNullOrBlank()) emptyMap() else {
+                val json = JSONObject(encoded)
+                json.keys().asSequence().associateWith { json.optLong(it, 0L) }
+            }
+        } catch (_: JSONException) {
+            emptyMap()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun writeNotificationHistory(prefs: SharedPreferences?, entries: Map<String, Long>): Boolean =
+        try {
+            prefs?.edit()
+                ?.putString(KEY_MESSAGE_NOTIFICATION_DEDUPE, JSONObject(entries).toString())
+                ?.commit() == true
+        } catch (_: Exception) {
+            false
+        }
+
+    private fun pushTraceId(messageId: String): String? {
+        if (!Log.isLoggable(LOG_TAG, Log.DEBUG)) return null
+        if (messageId.isBlank()) return "missing"
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(pushTraceSalt)
+        return digest.digest(messageId.toByteArray(Charsets.UTF_8))
+            .take(8).joinToString("") { "%02x".format(it) }
     }
 
     private fun showFallbackNotification(message: RemoteMessage) {
@@ -195,26 +230,35 @@ class XxxFirebaseMessagingService : FirebaseMessagingService() {
 
     private fun contactName(id: String): String {
         if (id.isBlank()) return ""
-        val prefs = com.example.p2pcodec2.SecurePrefs.get(this)
+        val prefs = securePrefsOrNull() ?: return id
         return prefs.getString("$KEY_CONTACT_PREFIX$id", null)?.takeIf { it.isNotBlank() } ?: id
     }
 
     private fun incrementUnreadCount(): Int {
-        val prefs = com.example.p2pcodec2.SecurePrefs.get(this)
+        // Safe display fallback; never persist count through plaintext storage.
+        val prefs = securePrefsOrNull() ?: return 1
         val count = prefs.getInt(KEY_UNREAD_NOTIFICATION_COUNT, 0) + 1
         prefs.edit().putInt(KEY_UNREAD_NOTIFICATION_COUNT, count).apply()
         return count
     }
 
+    private fun securePrefsOrNull(): SharedPreferences? =
+        when (val result = SecurePrefs.open(this)) {
+            is SecurePrefsResult.Open -> result.prefs
+            is SecurePrefsResult.Unavailable -> null
+        }
+
     private fun notificationManager(): NotificationManager =
         getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
     companion object {
-        private const val PREFS_NAME = "xxxlink_prefs"
-        private const val KEY_LOCAL_ID = "local_id"
         private const val KEY_CONTACT_PREFIX = "contact_name_"
         private const val KEY_FCM_TOKEN = "fcm_token"
         private const val KEY_UNREAD_NOTIFICATION_COUNT = "unread_notification_count"
+        private const val KEY_MESSAGE_NOTIFICATION_DEDUPE = "message_notification_dedupe_v1"
+        private const val LOG_TAG = "XLinkPush"
+        private val messageDeduplicator = MessageNotificationDeduplicator()
+        private val pushTraceSalt by lazy { ByteArray(32).also(SecureRandom()::nextBytes) }
         // v4: see MainActivity for rationale (raw resource rename invalidated
         // the cached sound URI on v3 channels).
         private const val NOTIFICATION_CALLS_CHANNEL_ID = "xxxlink_calls_v4"
@@ -224,6 +268,5 @@ class XxxFirebaseMessagingService : FirebaseMessagingService() {
         private const val NOTIFICATION_CALL_ID = 5001
         private const val NOTIFICATION_MESSAGE_ID_BASE = 6000
         private const val NOTIFICATION_FALLBACK_ID = 7001
-        private const val KEY_APP_IN_FOREGROUND = "app_in_foreground"
     }
 }

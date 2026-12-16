@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.example.xxxlinkxxx.R
 
@@ -31,20 +32,32 @@ class CallForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val callerName = intent?.getStringExtra(EXTRA_CALLER_NAME) ?: "X-link call"
-        // ALWAYS call startForeground first, even on stop path — Android 12+
-        // throws ForegroundServiceDidNotStartInTimeException otherwise if the
-        // service was started via startForegroundService().
-        startForegroundWithNotification(callerName)
-
-        if (intent?.action == ACTION_STOP) {
+        val startIntent = intent ?: run {
             stopSelf()
             return START_NOT_STICKY
         }
-
-        acquireWakeLock()
-        registerEndReceiver()
-        return START_STICKY
+        val owner = startIntent.getStringExtra(EXTRA_OWNER)
+        val generation = startIntent.getLongExtra(EXTRA_GENERATION, 0L)
+        if (owner.isNullOrBlank() || generation <= 0L) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        try {
+            startForegroundWithNotification(startIntent.getStringExtra(EXTRA_CALLER_NAME) ?: "X-link call")
+            if (startIntent.action == ACTION_STOP) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            acquireWakeLock()
+            registerEndReceiver()
+        } catch (error: Exception) {
+            Log.e("CallAudio", "Foreground service could not start", error)
+            sendBroadcast(Intent(ACTION_AUDIO_FAILED).setPackage(packageName)
+                .putExtra(EXTRA_OWNER, owner).putExtra(EXTRA_GENERATION, generation))
+            releaseWakeLock()
+            stopSelf()
+        }
+        return START_NOT_STICKY
     }
 
     private fun startForegroundWithNotification(callerName: String) {
@@ -75,7 +88,7 @@ class CallForegroundService : Service() {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         } else {
             startForeground(NOTIFICATION_ID, notification)
@@ -151,16 +164,24 @@ class CallForegroundService : Service() {
         const val ACTION_STOP = "com.example.p2pcodec2.action.CALL_STOP"
         const val ACTION_END_CALL = "com.example.p2pcodec2.action.CALL_END_FROM_NOTIFICATION"
         const val EXTRA_CALLER_NAME = "caller_name"
+        internal const val ACTION_AUDIO_FAILED = "com.example.p2pcodec2.action.CALL_AUDIO_FAILED"
+        internal const val EXTRA_OWNER = "call_owner"
+        internal const val EXTRA_GENERATION = "identity_generation"
 
-        fun start(context: Context, callerName: String) {
+        internal fun start(context: Context, callerName: String, owner: IdentityOperationOwner): Boolean {
             val intent = Intent(context, CallForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_CALLER_NAME, callerName)
+                putExtra(EXTRA_OWNER, owner.operationId)
+                putExtra(EXTRA_GENERATION, owner.lease.generation)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
+                else context.startService(intent)
+                true
+            } catch (error: Exception) {
+                Log.e("CallAudio", "Foreground audio start rejected", error)
+                false
             }
         }
 

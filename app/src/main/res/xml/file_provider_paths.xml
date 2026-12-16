@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <external-files-path name="updates" path="updates/"/>
     <files-path name="updates_internal" path="updates/"/>
     <files-path name="beta_logs" path="beta_logs/"/>
     <!-- Received/sent photos so the share intent can hand them to other apps. -->

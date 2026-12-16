@@ -1,9 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="oled_black">#FF000000</color>
-    <color name="control">#FF101010</color>
-    <color name="line">#FF333333</color>
-    <color name="text_primary">#FFB8B8B8</color>
-    <color name="text_secondary">#FF888888</color>
-    <color name="text_muted">#FF5F5F5F</color>
+    <color name="oled_black">#000000</color>
+    <color name="background_main">#0C1014</color>
+    <color name="surface_card">#171D24</color>
+    <color name="line">#262E37</color>
+    <color name="line_control">#465563</color>
+    <color name="bubble_incoming">#202832</color>
+    <color name="bubble_outgoing">#173C50</color>
+    <color name="text_primary">#EDF1F5</color>
+    <color name="text_secondary">#A7B1BC</color>
+    <color name="text_metadata">#A7B1BC</color>
+    <color name="text_muted">#8995A3</color>
+    <color name="accent">#66CAE9</color>
+    <color name="text_on_accent">#0C202B</color>
+    <color name="danger">#FF9DA7</color>
+    <color name="positive">#8BD8A5</color>
+    <color name="surface_danger">#50252E</color>
+    <color name="surface_positive">#1E4335</color>
+    <color name="surface_avatar">#1C303C</color>
+    <color name="surface_disabled">#202832</color>
+    <color name="text_disabled">#7C8998</color>
+    <color name="state_ripple">#3366CAE9</color>
+    <color name="surface_quote">#1FFFFFFF</color>
 </resources>

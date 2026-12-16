@@ -1,14 +1,25 @@
-import java.util.Properties
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
 
-val localProps = Properties().also { props ->
-    val f = rootProject.file("local.properties")
-    if (f.exists()) props.load(f.inputStream())
+val updateManifestPublicKeyB64 = providers.gradleProperty("XLINK_UPDATE_MANIFEST_PUBLIC_KEY_B64")
+    .orNull.orEmpty()
+require(updateManifestPublicKeyB64.matches(Regex("[A-Za-z0-9+/=]*"))) {
+    "XLINK_UPDATE_MANIFEST_PUBLIC_KEY_B64 must be standard Base64"
 }
+
+val releaseStorePath = providers.gradleProperty("XLINK_RELEASE_STORE_FILE")
+    .orElse(providers.environmentVariable("XLINK_RELEASE_STORE_FILE")).orNull
+val releaseStorePassword = providers.gradleProperty("XLINK_RELEASE_STORE_PASSWORD")
+    .orElse(providers.environmentVariable("XLINK_RELEASE_STORE_PASSWORD")).orNull
+val releaseKeyAlias = providers.gradleProperty("XLINK_RELEASE_KEY_ALIAS")
+    .orElse(providers.environmentVariable("XLINK_RELEASE_KEY_ALIAS")).orNull
+val releaseKeyPassword = providers.gradleProperty("XLINK_RELEASE_KEY_PASSWORD")
+    .orElse(providers.environmentVariable("XLINK_RELEASE_KEY_PASSWORD")).orNull
+val releaseSigningReady = listOf(
+    releaseStorePath, releaseStorePassword, releaseKeyAlias, releaseKeyPassword
+).all { !it.isNullOrBlank() } && releaseStorePath?.let { file(it).isFile } == true
 
 if (file("google-services.json").exists()) {
     apply(plugin = "com.google.gms.google-services")
@@ -24,18 +35,14 @@ android {
         applicationId = "com.example.xxxlinkxxx"
         minSdk = 23
         targetSdk = 34
-        versionCode = 2004
-        versionName = "2.0.4-beta"
+        versionCode = 3000
+        versionName = "3.0"
+        buildConfigField("String", "UPDATE_MANIFEST_PUBLIC_KEY_B64", "\"$updateManifestPublicKeyB64\"")
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
 
-        // TURN creds baked from local.properties. WARNING: visible to anyone
-        // who decompiles the APK — replace with short-lived backend-issued
-        // creds before production release.
-        buildConfigField("String", "TURN_USERNAME", "\"${localProps.getProperty("turn.username", "")}\"")
-        buildConfigField("String", "TURN_PASSWORD", "\"${localProps.getProperty("turn.password", "")}\"")
     }
 
     signingConfigs {
@@ -47,6 +54,14 @@ android {
                 keyPassword = "android"
             }
         }
+        if (releaseSigningReady) {
+            create("release") {
+                storeFile = file(requireNotNull(releaseStorePath))
+                storePassword = requireNotNull(releaseStorePassword)
+                keyAlias = requireNotNull(releaseKeyAlias)
+                keyPassword = requireNotNull(releaseKeyPassword)
+            }
+        }
     }
 
     buildTypes {
@@ -56,9 +71,7 @@ android {
             // weren't enough; needs deeper investigation before re-enabling.
             isMinifyEnabled = false
             isShrinkResources = false
-            if (projectDebugKeystore.exists()) {
-                signingConfig = signingConfigs.getByName("debug")
-            }
+            if (releaseSigningReady) signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -97,6 +110,12 @@ android {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
 
+    lint {
+        baseline = file("lint-baseline.xml")
+        warningsAsErrors = true
+        disable += "GradleDependency"
+    }
+
     // Rename APK outputs to `x-link-<versionName>[-debug].apk` so the file the
     // user downloads to their phone has a recognizable name.
     applicationVariants.all {
@@ -109,8 +128,31 @@ android {
     }
 }
 
+// Aggregate tasks such as `assemble` eventually execute release-named child
+// tasks, so guard execution rather than relying on the originally requested name.
+fun String.isReleaseExecutionTask(): Boolean =
+    contains("release", ignoreCase = true) && !contains("clean", ignoreCase = true)
+
+tasks.configureEach {
+    if (name.isReleaseExecutionTask()) {
+        doFirst {
+            require(releaseSigningReady) {
+                "Release tasks require external XLINK_RELEASE_* signing configuration; debug signing is forbidden"
+            }
+        }
+    }
+}
+gradle.taskGraph.whenReady {
+    if (allTasks.any { it.project == project && it.name.isReleaseExecutionTask() }) {
+        require(releaseSigningReady) {
+            "Release task graph requires external XLINK_RELEASE_* signing configuration; debug signing is forbidden"
+        }
+    }
+}
+
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 
     // ===== WebRTC =====
     implementation("io.github.webrtc-sdk:android:144.7559.01")
@@ -142,4 +184,8 @@ dependencies {
 
     // ===== Encrypted SharedPreferences (Keystore-wrapped master key) =====
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+
+    // Reviewed lightweight EC arithmetic for the unwired portable-identity design seam.
+    // No provider is registered globally; JCA remains responsible only for key materialization.
+    implementation("org.bouncycastle:bcprov-jdk18on:1.84")
 }

@@ -1,97 +1,126 @@
 <?xml version="1.0" encoding="utf-8"?>
 <androidx.drawerlayout.widget.DrawerLayout
     xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:tools="http://schemas.android.com/tools"
     android:id="@+id/drawerLayout"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/oled_black"
-    tools:context=".MainActivity">
+    tools:context="com.example.p2pcodec2.MainActivity">
 
     <!-- ═══════════════════════════  MAIN CONTENT  ═══════════════════════════ -->
     <FrameLayout
         android:id="@+id/main"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:padding="16dp">
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="12dp">
 
         <!-- PHOTO AUTH -->
         <LinearLayout
             android:id="@+id/photoAuthScreen"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:gravity="center_vertical"
             android:orientation="vertical">
 
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="X-link"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp"
+                android:paddingTop="16dp"
+                android:paddingBottom="12dp"
+                android:text="@string/app_name"
                 android:textColor="@color/text_primary"
-                android:textSize="28sp"
+                android:textSize="36sp"
                 android:textStyle="bold" />
 
-            <TextView
-                android:id="@+id/photoAuthStatus"
+            <ScrollView
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:text="Select photo, then enter password"
-                android:textColor="@color/text_secondary"
-                android:textSize="14sp" />
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:fillViewport="true"
+                android:scrollbars="none">
 
-            <Button
-                android:id="@+id/btnChooseAuthPhoto"
-                android:layout_width="match_parent"
-                android:layout_height="52dp"
-                android:layout_marginTop="22dp"
-                android:background="@drawable/bg_action_neutral"
-                android:text="Choose photo"
-                android:textColor="@color/text_primary" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="vertical"
+                    android:paddingStart="8dp"
+                    android:paddingEnd="8dp"
+                    android:paddingTop="16dp"
+                    android:paddingBottom="16dp">
 
-            <TextView
-                android:id="@+id/authPhotoChosen"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:textColor="@color/text_muted"
-                android:textSize="12sp"
-                android:visibility="gone"
-                tools:text="✓ Photo loaded" />
+                    <TextView
+                        android:id="@+id/photoAuthStatus"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:text="@string/auth_photo_instruction"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="15sp" />
 
-            <EditText
-                android:id="@+id/authPasswordInput"
-                android:layout_width="match_parent"
-                android:layout_height="52dp"
-                android:layout_marginTop="16dp"
-                android:background="@drawable/bg_input_pill"
-                android:hint="Password"
-                android:inputType="textPassword"
-                android:paddingStart="16dp"
-                android:paddingEnd="16dp"
-                android:textColor="@color/text_primary"
-                android:textColorHint="@color/text_muted"
-                android:textSize="16sp" />
+                    <Button
+                        android:id="@+id/btnChooseAuthPhoto"
+                        style="@style/XLinkActionButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="24dp"
+                        android:text="@string/auth_choose_photo"
+                        android:paddingTop="12dp"
+                        android:paddingBottom="12dp" />
 
-            <Button
-                android:id="@+id/btnLoginWithPassword"
-                android:layout_width="match_parent"
-                android:layout_height="52dp"
-                android:layout_marginTop="16dp"
-                android:background="@drawable/bg_action_primary"
-                android:enabled="false"
-                android:text="Log in"
-                android:textColor="@color/text_primary"
-                android:textStyle="bold" />
+                    <TextView
+                        android:id="@+id/authPhotoChosen"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:textColor="@color/positive"
+                        android:textSize="13sp"
+                        android:visibility="gone"
+                        tools:text="✓ Photo loaded" />
 
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="24dp"
-                android:gravity="center"
-                android:text="Your photo + password derive the account locally.\nNeither leaves the device."
-                android:textColor="@color/text_muted"
-                android:textSize="11sp" />
+                    <EditText
+                        android:id="@+id/authPasswordInput"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:background="@drawable/bg_input_pill"
+                        android:hint="@string/auth_password_hint"
+                        android:inputType="textPassword"
+                        android:paddingStart="16dp"
+                        android:paddingEnd="16dp"
+                        android:textColor="@color/text_primary"
+                        android:textColorHint="@color/text_muted"
+                        android:textSize="16sp"
+                        android:minHeight="52dp"
+                        android:paddingTop="10dp"
+                        android:paddingBottom="10dp" />
+
+                    <Button
+                        android:id="@+id/btnLoginWithPassword"
+                        style="@style/XLinkActionButton.Primary"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:enabled="false"
+                        android:text="@string/auth_log_in"
+                        android:paddingTop="12dp"
+                        android:paddingBottom="12dp" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="24dp"
+                        android:gravity="center"
+                        android:text="@string/auth_privacy"
+                        android:textColor="@color/text_muted"
+                        android:textSize="13sp" />
+                </LinearLayout>
+            </ScrollView>
         </LinearLayout>
 
         <!-- CONTACT LIST -->
@@ -102,69 +131,72 @@
             android:orientation="vertical"
             android:visibility="gone">
 
-            <!-- Header: hamburger + "Chats" + pill-shaped search input inline.
-                 Same visual feel as the drawer items — rounded background,
-                 muted text, compact height. -->
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="4dp"
+                android:layout_marginTop="4dp"
+                android:letterSpacing="0.16"
+                android:text="@string/app_name"
+                android:textAllCaps="true"
+                android:textColor="@color/text_muted"
+                android:textSize="11sp" />
+
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="56dp"
+                android:layout_height="wrap_content"
+                android:minHeight="56dp"
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
 
-                <Button
-                    android:id="@+id/btnMenu"
-                    android:layout_width="40dp"
-                    android:layout_height="40dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:gravity="center"
-                    android:includeFontPadding="false"
-                    android:minWidth="0dp"
-                    android:minHeight="0dp"
-                    android:padding="0dp"
-                    android:text="&#9776;"
-                    android:textColor="@color/text_primary"
-                    android:textSize="22sp" />
-
                 <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="6dp"
-                    android:text="Chats"
-                    android:textColor="@color/text_primary"
-                    android:textSize="18sp"
-                    android:textStyle="bold" />
-
-                <EditText
-                    android:id="@+id/chatListSearchInput"
                     android:layout_width="0dp"
-                    android:layout_height="40dp"
-                    android:layout_marginStart="12dp"
-                    android:layout_marginEnd="6dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
                     android:layout_weight="1"
-                    android:background="@drawable/bg_search_pill"
-                    android:hint="Search or paste ID"
-                    android:inputType="text"
-                    android:paddingStart="14dp"
-                    android:paddingEnd="14dp"
-                    android:singleLine="true"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="@string/chat_list_title"
                     android:textColor="@color/text_primary"
-                    android:textColorHint="@color/text_muted"
-                    android:textSize="13sp" />
+                    android:textSize="30sp" />
 
                 <TextView
                     android:id="@+id/tvUnreadCount"
                     android:layout_width="wrap_content"
-                    android:layout_height="22dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="8dp"
                     android:minWidth="22dp"
                     android:gravity="center"
-                    android:paddingStart="6dp"
-                    android:paddingEnd="6dp"
-                    android:background="@drawable/bg_badge"
-                    android:textColor="@color/oled_black"
-                    android:textSize="12sp"
-                    android:textStyle="bold"
+                    android:paddingStart="4dp"
+                    android:paddingEnd="4dp"
+                    android:textColor="@color/text_muted"
+                    android:textSize="13sp"
                     android:visibility="gone" />
+
+                <Button
+                    android:id="@+id/btnMenu"
+                    style="@style/XLinkIconButton"
+                    android:contentDescription="@string/open_menu"
+                    app:drawableStartCompat="@drawable/ic_menu_24" />
             </LinearLayout>
+
+            <EditText
+                android:id="@+id/chatListSearchInput"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:layout_marginBottom="8dp"
+                android:minHeight="48dp"
+                android:background="@drawable/bg_search_pill"
+                app:drawableStartCompat="@drawable/ic_search_24"
+                android:drawablePadding="10dp"
+                android:hint="@string/chat_list_search_hint"
+                android:inputType="text"
+                android:paddingStart="15dp"
+                android:paddingEnd="15dp"
+                android:singleLine="true"
+                android:textColor="@color/text_primary"
+                android:textColorHint="@color/text_muted"
+                android:textSize="14sp" />
 
             <TextView
                 android:id="@+id/status"
@@ -202,75 +234,75 @@
 
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="48dp"
+                android:layout_height="wrap_content"
+                android:minHeight="56dp"
+                android:gravity="center_vertical"
                 android:orientation="horizontal">
 
                 <Button
                     android:id="@+id/btnBackFromAddContact"
-                    android:layout_width="44dp"
-                    android:layout_height="40dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:gravity="center"
-                    android:includeFontPadding="false"
-                    android:minWidth="0dp"
-                    android:minHeight="0dp"
-                    android:padding="0dp"
-                    android:text="←"
-                    android:textColor="@color/text_primary"
-                    android:textSize="22sp" />
+                    style="@style/XLinkIconButton"
+                    app:drawableStartCompat="@drawable/ic_back_24"
+                    android:contentDescription="@string/navigate_back" />
 
                 <TextView
                     android:layout_width="0dp"
-                    android:layout_height="match_parent"
+                    android:layout_height="wrap_content"
                     android:layout_marginStart="8dp"
                     android:layout_weight="1"
                     android:gravity="center_vertical"
-                    android:text="New chat"
+                    android:text="@string/add_contact_title"
                     android:textColor="@color/text_primary"
-                    android:textSize="18sp"
+                    android:textSize="22sp"
                     android:textStyle="bold" />
             </LinearLayout>
 
             <EditText
                 android:id="@+id/addContactIdInput"
                 android:layout_width="match_parent"
-                android:layout_height="48dp"
+                android:layout_height="wrap_content"
                 android:layout_marginTop="24dp"
                 android:background="@drawable/bg_input_pill"
                 android:fontFamily="monospace"
-                android:hint="Contact ID"
+                android:hint="@string/add_contact_id"
                 android:imeOptions="actionNext"
                 android:inputType="textNoSuggestions|textCapCharacters"
                 android:paddingStart="16dp"
                 android:paddingEnd="16dp"
                 android:singleLine="true"
                 android:textColor="@color/text_primary"
-                android:textColorHint="@color/text_muted" />
+                android:textColorHint="@color/text_muted"
+                android:minHeight="52dp"
+                android:paddingTop="10dp"
+                android:paddingBottom="10dp" />
 
             <EditText
                 android:id="@+id/addContactNameInput"
                 android:layout_width="match_parent"
-                android:layout_height="48dp"
+                android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:background="@drawable/bg_input_pill"
-                android:hint="Local name"
+                android:hint="@string/add_contact_name"
                 android:imeOptions="actionDone"
                 android:inputType="textCapWords"
                 android:paddingStart="16dp"
                 android:paddingEnd="16dp"
                 android:singleLine="true"
                 android:textColor="@color/text_primary"
-                android:textColorHint="@color/text_muted" />
+                android:textColorHint="@color/text_muted"
+                android:minHeight="52dp"
+                android:paddingTop="10dp"
+                android:paddingBottom="10dp" />
 
             <Button
                 android:id="@+id/btnAddContact"
+                style="@style/XLinkActionButton.Primary"
                 android:layout_width="match_parent"
-                android:layout_height="52dp"
+                android:layout_height="wrap_content"
                 android:layout_marginTop="16dp"
-                android:background="@drawable/bg_action_primary"
-                android:text="Add"
-                android:textColor="@color/text_primary"
-                android:textStyle="bold" />
+                android:text="@string/add_contact_action"
+                android:paddingTop="12dp"
+                android:paddingBottom="12dp" />
         </LinearLayout>
 
         <!-- CHAT -->
@@ -283,26 +315,20 @@
 
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="48dp"
+                android:layout_height="wrap_content"
+                android:minHeight="56dp"
+                android:gravity="center_vertical"
                 android:orientation="horizontal">
 
                 <Button
                     android:id="@+id/btnBack"
-                    android:layout_width="44dp"
-                    android:layout_height="match_parent"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:gravity="center"
-                    android:includeFontPadding="false"
-                    android:minWidth="0dp"
-                    android:minHeight="0dp"
-                    android:padding="0dp"
-                    android:text="←"
-                    android:textColor="@color/text_primary"
-                    android:textSize="22sp" />
+                    style="@style/XLinkIconButton"
+                    app:drawableStartCompat="@drawable/ic_back_24"
+                    android:contentDescription="@string/navigate_back" />
 
                 <LinearLayout
                     android:layout_width="0dp"
-                    android:layout_height="match_parent"
+                    android:layout_height="wrap_content"
                     android:layout_marginStart="8dp"
                     android:layout_weight="1"
                     android:gravity="center_vertical"
@@ -314,9 +340,10 @@
                         android:layout_height="wrap_content"
                         android:singleLine="true"
                         android:textColor="@color/text_primary"
-                        android:textSize="16sp"
-                        android:textStyle="bold"
-                        tools:text="Alex" />
+                        android:textSize="18sp"
+                        tools:text="Alex"
+                        android:fontFamily="sans-serif-medium"
+                        android:ellipsize="end" />
 
                     <TextView
                         android:id="@+id/chatPeerId"
@@ -326,78 +353,82 @@
                         android:textColor="@color/text_muted"
                         android:textSize="12sp"
                         android:visibility="gone"
-                        tools:text="4C024A76" />
+                        tools:text="4C024A76"
+                        android:fontFamily="monospace"
+                        android:ellipsize="end" />
                 </LinearLayout>
 
                 <!-- Inline "+ Add" pill: appears only when peer is not in saved contacts.
                      Sits in the top bar so it never collides with the title or other actions. -->
                 <Button
                     android:id="@+id/btnBannerAddContact"
+                    style="@style/XLinkActionButton"
                     android:layout_width="wrap_content"
-                    android:layout_height="32dp"
+                    android:layout_height="wrap_content"
                     android:layout_gravity="center_vertical"
                     android:layout_marginStart="6dp"
                     android:layout_marginEnd="2dp"
                     android:background="@drawable/bg_add_pill"
                     android:minWidth="0dp"
-                    android:minHeight="0dp"
+                    android:minHeight="48dp"
                     android:paddingStart="10dp"
                     android:paddingEnd="10dp"
                     android:text="+ Add"
-                    android:textColor="@color/text_primary"
+                    android:textColor="@color/action_text"
                     android:textSize="12sp"
-                    android:visibility="gone" />
+                    android:visibility="gone"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="4dp" />
 
                 <Button
                     android:id="@+id/btnSearch"
-                    android:layout_width="44dp"
-                    android:layout_height="match_parent"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:minWidth="0dp"
-                    android:minHeight="0dp"
-                    android:padding="0dp"
-                    android:text="&#128269;"
-                    android:textColor="@color/text_primary"
-                    android:textSize="18sp" />
+                    style="@style/XLinkIconButton"
+                    app:drawableStartCompat="@drawable/ic_search_24"
+                    android:contentDescription="@string/search_messages" />
 
                 <ImageButton
                     android:id="@+id/btnCall"
                     android:layout_width="48dp"
-                    android:layout_height="match_parent"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:contentDescription="Call"
+                    android:layout_height="48dp"
+                    android:background="@drawable/bg_icon_action"
+                    android:contentDescription="@string/call_contact"
                     android:padding="12dp"
                     android:scaleType="center"
-                    android:src="@drawable/ic_phone_24" />
+                    android:src="@drawable/ic_phone_24"
+                    app:tint="@color/icon_tint" />
             </LinearLayout>
 
 
             <LinearLayout
                 android:id="@+id/callControls"
                 android:layout_width="match_parent"
-                android:layout_height="48dp"
+                android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
+                android:minHeight="48dp"
+                android:gravity="bottom"
                 android:orientation="horizontal"
                 android:visibility="gone">
 
                 <Button
                     android:id="@+id/btnAccept"
+                    style="@style/XLinkActionButton.Positive"
                     android:layout_width="0dp"
-                    android:layout_height="match_parent"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:backgroundTint="@color/control"
-                    android:text="Accept"
-                    android:textColor="@color/text_primary" />
+                    android:text="@string/call_accept"
+                    android:paddingTop="12dp"
+                    android:paddingBottom="12dp" />
 
                 <Button
                     android:id="@+id/btnDisconnect"
+                    style="@style/XLinkActionButton.Danger"
                     android:layout_width="0dp"
-                    android:layout_height="match_parent"
+                    android:layout_height="wrap_content"
                     android:layout_marginStart="8dp"
                     android:layout_weight="1"
-                    android:backgroundTint="@color/control"
-                    android:text="End"
-                    android:textColor="@color/text_primary" />
+                    android:text="@string/call_end"
+                    android:paddingTop="12dp"
+                    android:paddingBottom="12dp" />
             </LinearLayout>
 
             <TextView
@@ -405,7 +436,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:textColor="@color/text_secondary"
+                android:textColor="@color/text_metadata"
                 android:textSize="12sp"
                 android:visibility="gone"
                 tools:text="CONNECTED" />
@@ -414,34 +445,37 @@
             <LinearLayout
                 android:id="@+id/chatSearchBar"
                 android:layout_width="match_parent"
-                android:layout_height="44dp"
-                android:layout_marginTop="6dp"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
                 android:orientation="horizontal"
-                android:visibility="gone">
+                android:visibility="gone"
+                android:minHeight="48dp"
+                android:gravity="center_vertical">
 
                 <EditText
                     android:id="@+id/chatSearchInput"
                     android:layout_width="0dp"
-                    android:layout_height="match_parent"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:backgroundTint="@color/line"
-                    android:hint="Search messages..."
+                    android:hint="@string/search_messages"
                     android:inputType="text"
                     android:singleLine="true"
                     android:textColor="@color/text_primary"
-                    android:textColorHint="@color/text_muted" />
+                    android:textColorHint="@color/text_muted"
+                    android:minHeight="48dp"
+                    android:background="@drawable/bg_search_pill"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:paddingTop="10dp"
+                    android:paddingBottom="10dp"
+                    android:textSize="15sp" />
 
                 <Button
                     android:id="@+id/btnClearSearch"
-                    android:layout_width="44dp"
-                    android:layout_height="match_parent"
+                    style="@style/XLinkIconButton"
                     android:layout_marginStart="6dp"
-                    android:backgroundTint="@color/control"
-                    android:minWidth="0dp"
-                    android:minHeight="0dp"
-                    android:padding="0dp"
-                    android:text="&#10005;"
-                    android:textColor="@color/text_primary" />
+                    app:drawableStartCompat="@drawable/ic_close_24"
+                    android:contentDescription="@string/clear_search" />
             </LinearLayout>
 
             <ScrollView
@@ -465,20 +499,21 @@
             <LinearLayout
                 android:id="@+id/replyPreviewBar"
                 android:layout_width="match_parent"
-                android:layout_height="40dp"
-                android:layout_marginTop="6dp"
-                android:background="@color/control"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_reply_preview"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingStart="10dp"
-                android:paddingEnd="4dp"
-                android:visibility="gone">
+                android:paddingStart="12dp"
+                android:paddingEnd="0dp"
+                android:visibility="gone"
+                android:minHeight="48dp">
 
                 <View
                     android:layout_width="3dp"
-                    android:layout_height="match_parent"
+                    android:layout_height="24dp"
                     android:layout_marginEnd="8dp"
-                    android:background="#FF4FC3F7" />
+                    android:background="@color/accent" />
 
                 <LinearLayout
                     android:layout_width="0dp"
@@ -489,8 +524,8 @@
                     <TextView
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="Replying"
-                        android:textColor="#FF4FC3F7"
+                        android:text="@string/chat_replying"
+                        android:textColor="@color/accent"
                         android:textSize="11sp"
                         android:textStyle="bold" />
 
@@ -499,73 +534,63 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:singleLine="true"
-                        android:textColor="@color/text_muted"
+                        android:textColor="@color/text_secondary"
                         android:textSize="12sp"
-                        tools:text="Какое-то сообщение..." />
+                        tools:text="Какое-то сообщение..."
+                        android:ellipsize="end" />
                 </LinearLayout>
 
                 <Button
                     android:id="@+id/btnCancelReply"
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:gravity="center"
-                    android:includeFontPadding="false"
-                    android:minWidth="0dp"
-                    android:minHeight="0dp"
-                    android:padding="0dp"
-                    android:text="&#10005;"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="16sp" />
+                    style="@style/XLinkIconButton"
+                    app:drawableStartCompat="@drawable/ic_close_24"
+                    android:contentDescription="@string/cancel_reply" />
             </LinearLayout>
 
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="48dp"
+                android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
+                android:minHeight="48dp"
+                android:gravity="center_vertical"
                 android:orientation="horizontal">
 
                 <Button
                     android:id="@+id/btnAttachPhoto"
-                    android:layout_width="44dp"
-                    android:layout_height="match_parent"
+                    style="@style/XLinkIconButton"
                     android:layout_marginEnd="6dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:minWidth="0dp"
-                    android:minHeight="0dp"
-                    android:padding="0dp"
-                    android:text="📎"
-                    android:textSize="18sp"
-                    android:textColor="@color/text_primary" />
+                    app:drawableStartCompat="@drawable/ic_attach_24"
+                    android:contentDescription="@string/attach_photo" />
 
                 <EditText
                     android:id="@+id/messageInput"
                     android:layout_width="0dp"
-                    android:layout_height="40dp"
-                    android:layout_gravity="center_vertical"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="bottom"
                     android:layout_weight="1"
                     android:background="@drawable/bg_search_pill"
-                    android:hint="Message"
+                    android:hint="@string/chat_message_hint"
                     android:inputType="textCapSentences|textMultiLine"
                     android:maxLines="2"
-                    android:paddingStart="14dp"
-                    android:paddingEnd="14dp"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
                     android:textColor="@color/text_primary"
-                    android:textColorHint="@color/text_muted" />
+                    android:textColorHint="@color/text_muted"
+                    android:minHeight="48dp"
+                    android:textSize="16sp"
+                    android:paddingTop="10dp"
+                    android:paddingBottom="10dp"
+                    android:gravity="center_vertical" />
 
                 <Button
                     android:id="@+id/btnSend"
-                    android:layout_width="44dp"
-                    android:layout_height="44dp"
-                    android:layout_gravity="center_vertical"
+                    style="@style/XLinkIconButton"
+                    android:layout_gravity="bottom"
                     android:layout_marginStart="8dp"
-                    android:background="@drawable/bg_avatar_circle"
-                    android:minWidth="0dp"
-                    android:minHeight="0dp"
-                    android:padding="0dp"
-                    android:text="↑"
-                    android:textColor="@color/text_primary"
-                    android:textSize="20sp" />
+                    android:background="@drawable/bg_send_action"
+                    app:drawableStartCompat="@drawable/ic_send_24"
+                    android:contentDescription="@string/send_message"
+                    android:drawableTint="@color/send_icon_tint" />
             </LinearLayout>
         </LinearLayout>
 
@@ -574,7 +599,7 @@
             android:id="@+id/incomingCallScreen"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:background="@color/oled_black"
+            android:background="@color/background_main"
             android:gravity="center_horizontal"
             android:orientation="vertical"
             android:visibility="gone">
@@ -588,30 +613,33 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:letterSpacing="0.18"
-                android:text="INCOMING CALL"
+                android:text="@string/incoming_call"
+                android:textAllCaps="true"
                 android:textColor="@color/text_muted"
                 android:textSize="11sp" />
 
             <TextView
-                android:layout_width="140dp"
-                android:layout_height="140dp"
-                android:layout_marginTop="20dp"
+                android:layout_width="112dp"
+                android:layout_height="112dp"
+                android:layout_marginTop="18dp"
                 android:background="@drawable/bg_avatar_circle"
-                android:gravity="center"
-                android:text="📞"
-                android:textColor="@color/text_primary"
-                android:textSize="56sp" />
+                app:drawableStartCompat="@drawable/ic_phone_48"
+                android:importantForAccessibility="no"
+                android:paddingStart="32dp"
+                android:paddingEnd="32dp" />
 
             <TextView
                 android:id="@+id/incomingCallerName"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="24dp"
+                android:layout_marginTop="20dp"
                 android:gravity="center"
                 android:textColor="@color/text_primary"
-                android:textSize="26sp"
-                android:textStyle="bold"
-                tools:text="Alex" />
+                android:textSize="25sp"
+                tools:text="Alex"
+                android:maxLines="2"
+                android:ellipsize="end"
+                android:fontFamily="sans-serif-medium" />
 
             <TextView
                 android:id="@+id/incomingCallerId"
@@ -631,34 +659,34 @@
 
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="56dp"
-                android:layout_marginStart="24dp"
-                android:layout_marginEnd="24dp"
-                android:layout_marginBottom="48dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="12dp"
+                android:layout_marginEnd="12dp"
+                android:layout_marginBottom="32dp"
                 android:orientation="horizontal">
 
                 <Button
                     android:id="@+id/btnDeclineIncoming"
+                    style="@style/XLinkActionButton.Danger"
                     android:layout_width="0dp"
-                    android:layout_height="match_parent"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:background="@drawable/bg_action_red"
-                    android:text="✕  Decline"
-                    android:textColor="#FFFFE0E0"
+                    android:text="@string/call_decline"
                     android:textSize="15sp"
-                    android:textStyle="bold" />
+                    android:paddingTop="12dp"
+                    android:paddingBottom="12dp" />
 
                 <Button
                     android:id="@+id/btnAcceptIncoming"
+                    style="@style/XLinkActionButton.Positive"
                     android:layout_width="0dp"
-                    android:layout_height="match_parent"
+                    android:layout_height="wrap_content"
                     android:layout_marginStart="12dp"
                     android:layout_weight="1"
-                    android:background="@drawable/bg_action_green"
-                    android:text="✓  Accept"
-                    android:textColor="#FFE0FFE0"
+                    android:text="@string/call_accept"
                     android:textSize="15sp"
-                    android:textStyle="bold" />
+                    android:paddingTop="12dp"
+                    android:paddingBottom="12dp" />
             </LinearLayout>
         </LinearLayout>
 
@@ -667,7 +695,7 @@
             android:id="@+id/outgoingCallScreen"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:background="@color/oled_black"
+            android:background="@color/background_main"
             android:gravity="center_horizontal"
             android:orientation="vertical"
             android:visibility="gone">
@@ -681,35 +709,38 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:letterSpacing="0.18"
-                android:text="CALLING"
+                android:text="@string/outgoing_call"
+                android:textAllCaps="true"
                 android:textColor="@color/text_muted"
                 android:textSize="11sp" />
 
             <TextView
-                android:layout_width="140dp"
-                android:layout_height="140dp"
-                android:layout_marginTop="20dp"
+                android:layout_width="112dp"
+                android:layout_height="112dp"
+                android:layout_marginTop="18dp"
                 android:background="@drawable/bg_avatar_circle"
-                android:gravity="center"
-                android:text="☎"
-                android:textColor="@color/text_primary"
-                android:textSize="60sp" />
+                app:drawableStartCompat="@drawable/ic_phone_48"
+                android:importantForAccessibility="no"
+                android:paddingStart="32dp"
+                android:paddingEnd="32dp" />
 
             <TextView
                 android:id="@+id/outgoingCallName"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="24dp"
+                android:layout_marginTop="20dp"
                 android:gravity="center"
                 android:textColor="@color/text_primary"
-                android:textSize="26sp"
-                android:textStyle="bold"
-                tools:text="Alex" />
+                android:textSize="25sp"
+                tools:text="Alex"
+                android:maxLines="2"
+                android:ellipsize="end"
+                android:fontFamily="sans-serif-medium" />
 
             <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="32dp"
+                android:layout_marginTop="16dp"
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
 
@@ -719,8 +750,9 @@
                     android:layout_height="wrap_content"
                     android:text="30"
                     android:textColor="@color/text_primary"
-                    android:textSize="48sp"
-                    android:textStyle="bold" />
+                    android:textSize="42sp"
+                    android:textStyle="bold"
+                    android:fontFamily="monospace" />
 
                 <TextView
                     android:layout_width="wrap_content"
@@ -738,16 +770,16 @@
 
             <Button
                 android:id="@+id/btnCancelOutgoingCall"
+                style="@style/XLinkActionButton.Danger"
                 android:layout_width="match_parent"
-                android:layout_height="56dp"
-                android:layout_marginStart="24dp"
-                android:layout_marginEnd="24dp"
-                android:layout_marginBottom="48dp"
-                android:background="@drawable/bg_action_red"
-                android:text="✕  Cancel"
-                android:textColor="#FFFFE0E0"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="12dp"
+                android:layout_marginEnd="12dp"
+                android:layout_marginBottom="32dp"
+                android:text="@string/call_cancel"
                 android:textSize="15sp"
-                android:textStyle="bold" />
+                android:paddingTop="12dp"
+                android:paddingBottom="12dp" />
         </LinearLayout>
 
         <!-- ACTIVE CALL -->
@@ -755,7 +787,7 @@
             android:id="@+id/activeCallScreen"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:background="@color/oled_black"
+            android:background="@color/background_main"
             android:gravity="center_horizontal"
             android:orientation="vertical"
             android:visibility="gone">
@@ -767,33 +799,37 @@
 
             <TextView
                 android:id="@+id/activeCallStatus"
+                android:accessibilityLiveRegion="polite"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:letterSpacing="0.18"
-                android:text="CONNECTED"
+                android:text="@string/active_call"
                 android:textColor="@color/text_muted"
-                android:textSize="11sp" />
+                android:textSize="11sp"
+                android:textAllCaps="true" />
 
             <TextView
-                android:layout_width="140dp"
-                android:layout_height="140dp"
-                android:layout_marginTop="20dp"
+                android:layout_width="112dp"
+                android:layout_height="112dp"
+                android:layout_marginTop="18dp"
                 android:background="@drawable/bg_avatar_circle"
-                android:gravity="center"
-                android:text="🎙️"
-                android:textColor="@color/text_primary"
-                android:textSize="56sp" />
+                app:drawableStartCompat="@drawable/ic_phone_48"
+                android:importantForAccessibility="no"
+                android:paddingStart="32dp"
+                android:paddingEnd="32dp" />
 
             <TextView
                 android:id="@+id/activeCallName"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="24dp"
+                android:layout_marginTop="20dp"
                 android:gravity="center"
                 android:textColor="@color/text_primary"
-                android:textSize="22sp"
-                android:textStyle="bold"
-                tools:text="Alex" />
+                android:textSize="25sp"
+                tools:text="Alex"
+                android:maxLines="2"
+                android:ellipsize="end"
+                android:fontFamily="sans-serif-medium" />
 
             <TextView
                 android:id="@+id/callTimer"
@@ -816,45 +852,53 @@
                 android:layout_height="wrap_content"
                 android:layout_marginStart="20dp"
                 android:layout_marginEnd="20dp"
-                android:layout_marginBottom="40dp"
+                android:layout_marginBottom="32dp"
                 android:gravity="center"
                 android:orientation="horizontal">
 
                 <Button
                     android:id="@+id/btnMuteMic"
+                    style="@style/XLinkActionButton"
                     android:layout_width="0dp"
-                    android:layout_height="56dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:background="@drawable/bg_action_neutral"
                     android:minWidth="0dp"
-                    android:text="🎤 Mic"
-                    android:textColor="@color/text_primary"
-                    android:textSize="14sp" />
+                    android:text="@string/call_mic"
+                    android:textSize="14sp"
+                    android:paddingTop="12dp"
+                    android:paddingBottom="12dp"
+                    android:paddingStart="4dp"
+                    android:paddingEnd="4dp" />
 
                 <Button
                     android:id="@+id/btnToggleSpeaker"
+                    style="@style/XLinkActionButton"
                     android:layout_width="0dp"
-                    android:layout_height="56dp"
+                    android:layout_height="wrap_content"
                     android:layout_marginStart="10dp"
                     android:layout_weight="1"
-                    android:background="@drawable/bg_action_neutral"
                     android:minWidth="0dp"
-                    android:text="🔊 Spk"
-                    android:textColor="@color/text_primary"
-                    android:textSize="14sp" />
+                    android:text="@string/call_speaker"
+                    android:textSize="14sp"
+                    android:paddingTop="12dp"
+                    android:paddingBottom="12dp"
+                    android:paddingStart="4dp"
+                    android:paddingEnd="4dp" />
 
                 <Button
                     android:id="@+id/btnEndActiveCall"
+                    style="@style/XLinkActionButton.Danger"
                     android:layout_width="0dp"
-                    android:layout_height="56dp"
+                    android:layout_height="wrap_content"
                     android:layout_marginStart="10dp"
                     android:layout_weight="1"
-                    android:background="@drawable/bg_action_red"
                     android:minWidth="0dp"
-                    android:text="✕ End"
-                    android:textColor="#FFFFE0E0"
+                    android:text="@string/call_end"
                     android:textSize="14sp"
-                    android:textStyle="bold" />
+                    android:paddingTop="12dp"
+                    android:paddingBottom="12dp"
+                    android:paddingStart="4dp"
+                    android:paddingEnd="4dp" />
             </LinearLayout>
         </LinearLayout>
 
@@ -863,64 +907,89 @@
             android:id="@+id/lockScreen"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:background="@color/oled_black"
-            android:gravity="center"
+            android:background="@color/background_main"
             android:orientation="vertical"
-            android:padding="32dp"
-            android:visibility="gone">
+            android:visibility="gone"
+            android:clickable="true"
+            android:focusable="true">
 
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:gravity="center"
-                android:text="X-link"
+                android:paddingTop="24dp"
+                android:paddingBottom="12dp"
+                android:text="@string/app_name"
                 android:textColor="@color/text_primary"
-                android:textSize="32sp"
+                android:textSize="36sp"
                 android:textStyle="bold" />
 
-            <TextView
-                android:id="@+id/lockStatus"
+            <ScrollView
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:gravity="center"
-                android:text="Enter PIN to unlock"
-                android:textColor="@color/text_secondary"
-                android:textSize="14sp" />
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:fillViewport="true"
+                android:scrollbars="none">
 
-            <EditText
-                android:id="@+id/pinInput"
-                android:layout_width="200dp"
-                android:layout_height="52dp"
-                android:layout_marginTop="24dp"
-                android:background="@drawable/bg_input_pill"
-                android:gravity="center"
-                android:hint="PIN"
-                android:inputType="numberPassword"
-                android:maxLength="8"
-                android:textColor="@color/text_primary"
-                android:textColorHint="@color/text_muted"
-                android:textSize="20sp" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:orientation="vertical"
+                    android:paddingStart="8dp"
+                    android:paddingEnd="8dp"
+                    android:paddingTop="16dp"
+                    android:paddingBottom="16dp">
 
-            <Button
-                android:id="@+id/btnUnlock"
-                android:layout_width="200dp"
-                android:layout_height="52dp"
-                android:layout_marginTop="16dp"
-                android:background="@drawable/bg_action_primary"
-                android:text="Unlock"
-                android:textColor="@color/text_primary"
-                android:textStyle="bold" />
+                    <TextView
+                        android:id="@+id/lockStatus"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:gravity="center"
+                        android:text="@string/app_lock_enter_pin"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="15sp" />
 
-            <Button
-                android:id="@+id/btnUseBiometric"
-                android:layout_width="200dp"
-                android:layout_height="48dp"
-                android:layout_marginTop="12dp"
-                android:background="@drawable/bg_action_neutral"
-                android:text="Use biometric"
-                android:textColor="@color/text_primary"
-                android:visibility="gone" />
+                    <EditText
+                        android:id="@+id/pinInput"
+                        android:layout_width="200dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="24dp"
+                        android:background="@drawable/bg_input_pill"
+                        android:gravity="center"
+                        android:hint="@string/app_lock_pin"
+                        android:inputType="numberPassword"
+                        android:maxLength="8"
+                        android:textColor="@color/text_primary"
+                        android:textColorHint="@color/text_muted"
+                        android:textSize="20sp"
+                        android:minHeight="52dp"
+                        android:paddingTop="10dp"
+                        android:paddingBottom="10dp" />
+
+                    <Button
+                        android:id="@+id/btnUnlock"
+                        style="@style/XLinkActionButton.Primary"
+                        android:layout_width="200dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:text="@string/app_lock_unlock"
+                        android:paddingTop="12dp"
+                        android:paddingBottom="12dp" />
+
+                    <Button
+                        android:id="@+id/btnUseBiometric"
+                        style="@style/XLinkActionButton"
+                        android:layout_width="200dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:text="@string/app_lock_biometric"
+                        android:visibility="gone"
+                        android:paddingTop="12dp"
+                        android:paddingBottom="12dp" />
+                </LinearLayout>
+            </ScrollView>
         </LinearLayout>
 
     </FrameLayout>
@@ -931,14 +1000,14 @@
         android:layout_width="300dp"
         android:layout_height="match_parent"
         android:layout_gravity="start"
-        android:background="@color/oled_black"
+        android:background="@color/background_main"
         android:orientation="vertical">
 
         <!-- Profile card (header) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:background="#FF111111"
+            android:background="@color/surface_card"
             android:orientation="vertical"
             android:paddingStart="20dp"
             android:paddingTop="24dp"
@@ -955,31 +1024,24 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="X-link"
+                    android:text="@string/app_name"
                     android:textColor="@color/text_primary"
-                    android:textSize="20sp"
-                    android:textStyle="bold" />
+                    android:textSize="23sp"
+                    android:fontFamily="sans-serif-medium" />
 
                 <Button
                     android:id="@+id/btnDrawerClose"
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:gravity="center"
-                    android:includeFontPadding="false"
-                    android:minWidth="0dp"
-                    android:minHeight="0dp"
-                    android:padding="0dp"
-                    android:text="&#10005;"
-                    android:textColor="@color/text_muted"
-                    android:textSize="16sp" />
+                    style="@style/XLinkIconButton"
+                    app:drawableStartCompat="@drawable/ic_close_24"
+                    android:contentDescription="@string/close_menu" />
             </LinearLayout>
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="20dp"
-                android:text="YOUR ID"
+                android:layout_marginTop="14dp"
+                android:text="@string/drawer_your_id"
+                android:textAllCaps="true"
                 android:textColor="@color/text_muted"
                 android:textSize="10sp"
                 android:letterSpacing="0.15" />
@@ -1001,17 +1063,19 @@
                     android:textColor="@color/text_primary"
                     android:textSize="20sp"
                     android:textStyle="bold"
-                    tools:text="7F31A2C0" />
+                    tools:text="7F31A2C0"
+                    android:ellipsize="end" />
 
                 <ImageButton
                     android:id="@+id/btnCopyMyId"
-                    android:layout_width="40dp"
-                    android:layout_height="40dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:contentDescription="Copy ID"
-                    android:padding="10dp"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:background="@drawable/bg_icon_action"
+                    android:contentDescription="@string/copy_id"
+                    android:padding="12dp"
                     android:scaleType="center"
-                    android:src="@drawable/ic_copy_24" />
+                    android:src="@drawable/ic_copy_24"
+                    app:tint="@color/icon_tint" />
             </LinearLayout>
         </LinearLayout>
 
@@ -1037,21 +1101,24 @@
                 <LinearLayout
                     android:id="@+id/btnDrawerShowQr"
                     style="@style/DrawerItem">
-                    <TextView style="@style/DrawerItemIcon" android:text="&#9633;" />
+                    <TextView style="@style/DrawerItemIcon"
+                        app:drawableStartCompat="@drawable/ic_qr_24" />
                     <TextView style="@style/DrawerItemText" android:text="Show my QR" />
                 </LinearLayout>
 
                 <LinearLayout
                     android:id="@+id/btnDrawerScanQr"
                     style="@style/DrawerItem">
-                    <TextView style="@style/DrawerItemIcon" android:text="&#9678;" />
+                    <TextView style="@style/DrawerItemIcon"
+                        app:drawableStartCompat="@drawable/ic_qr_scan_24" />
                     <TextView style="@style/DrawerItemText" android:text="Scan QR code" />
                 </LinearLayout>
 
                 <LinearLayout
                     android:id="@+id/btnNewGroup"
                     style="@style/DrawerItem">
-                    <TextView style="@style/DrawerItemIcon" android:text="&#128101;" />
+                    <TextView style="@style/DrawerItemIcon"
+                        app:drawableStartCompat="@drawable/ic_group_24" />
                     <TextView style="@style/DrawerItemText" android:text="New group" />
                 </LinearLayout>
 
@@ -1063,14 +1130,16 @@
                 <LinearLayout
                     android:id="@+id/btnExportBackup"
                     style="@style/DrawerItem">
-                    <TextView style="@style/DrawerItemIcon" android:text="&#8595;" />
+                    <TextView style="@style/DrawerItemIcon"
+                        app:drawableStartCompat="@drawable/ic_download_24" />
                     <TextView style="@style/DrawerItemText" android:text="Backup" />
                 </LinearLayout>
 
                 <LinearLayout
                     android:id="@+id/btnImportBackup"
                     style="@style/DrawerItem">
-                    <TextView style="@style/DrawerItemIcon" android:text="&#8593;" />
+                    <TextView style="@style/DrawerItemIcon"
+                        app:drawableStartCompat="@drawable/ic_upload_24" />
                     <TextView style="@style/DrawerItemText" android:text="Restore" />
                 </LinearLayout>
 
@@ -1082,21 +1151,24 @@
                 <LinearLayout
                     android:id="@+id/btnCheckUpdates"
                     style="@style/DrawerItem">
-                    <TextView style="@style/DrawerItemIcon" android:text="&#8635;" />
+                    <TextView style="@style/DrawerItemIcon"
+                        app:drawableStartCompat="@drawable/ic_update_24" />
                     <TextView style="@style/DrawerItemText" android:text="Check for updates" />
                 </LinearLayout>
 
                 <LinearLayout
                     android:id="@+id/btnCheckBeta"
                     style="@style/DrawerItem">
-                    <TextView style="@style/DrawerItemIcon" android:text="&#946;" />
+                    <TextView style="@style/DrawerItemIcon"
+                        app:drawableStartCompat="@drawable/ic_beta_24" />
                     <TextView style="@style/DrawerItemText" android:text="Check beta" />
                 </LinearLayout>
 
                 <LinearLayout
                     android:id="@+id/btnShareBetaLog"
                     style="@style/DrawerItem">
-                    <TextView style="@style/DrawerItemIcon" android:text="&#9881;" />
+                    <TextView style="@style/DrawerItemIcon"
+                        app:drawableStartCompat="@drawable/ic_log_24" />
                     <TextView style="@style/DrawerItemText" android:text="Share beta log" />
                 </LinearLayout>
 
@@ -1108,7 +1180,8 @@
                 <LinearLayout
                     android:id="@+id/btnAppLock"
                     style="@style/DrawerItem">
-                    <TextView style="@style/DrawerItemIcon" android:text="&#9737;" />
+                    <TextView style="@style/DrawerItemIcon"
+                        app:drawableStartCompat="@drawable/ic_lock_24" />
                     <TextView
                         android:id="@+id/btnAppLockText"
                         style="@style/DrawerItemText"
@@ -1128,14 +1201,12 @@
                 <LinearLayout
                     android:id="@+id/btnLogout"
                     style="@style/DrawerItem">
-                    <TextView
-                        style="@style/DrawerItemIcon"
-                        android:text="&#8635;"
-                        android:textColor="#FF8A8A" />
+                    <TextView style="@style/DrawerItemIcon"
+                        app:drawableStartCompat="@drawable/ic_logout_24" />
                     <TextView
                         style="@style/DrawerItemText"
                         android:text="Log out / Change account"
-                        android:textColor="#FF8A8A" />
+                        android:textColor="@color/danger" />
                 </LinearLayout>
 
                 <Space

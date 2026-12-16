@@ -6,6 +6,10 @@ service cloud.firestore {
       return value is string && value.matches('^[A-Z0-9]{4,32}$');
     }
 
+    function isGroupId(value) {
+      return value is string && value.matches('^[A-Z0-9-]{4,64}$');
+    }
+
     function isNonEmptyString(value, maxLength) {
       return value is string && value.size() > 0 && value.size() <= maxLength;
     }
@@ -16,8 +20,8 @@ service cloud.firestore {
         isNonEmptyString(request.resource.data[field], maxLength);
     }
 
-    function isClientMillis(value) {
-      return value is int && value > 0;
+    function isServerTime(value) {
+      return value is timestamp && value == request.time;
     }
 
     function callParticipant(data) {
@@ -29,25 +33,120 @@ service cloud.firestore {
     // ── v2 helpers ───────────────────────────────────────────────────────
     // Custom claim `localId` is set by the bindLocalId Cloud Function after
     // verifying the caller's ECDSA signature against the photo+password key.
-    // hasLocalIdClaim() == false → legacy client, fall back to old rules
-    // (grace period only — remove fallbacks once all clients update).
+    // Missing or malformed claims fail closed; there is no legacy access fallback.
     function hasLocalIdClaim() {
       return request.auth != null && 'localId' in request.auth.token;
     }
     function localIdClaim() {
       return request.auth.token.localId;
     }
+    function signedIdentity() {
+      return hasLocalIdClaim() && isShortId(localIdClaim()) &&
+        exists(/databases/$(database)/documents/bindings/$(localIdClaim())) &&
+        request.auth.uid in get(/databases/$(database)/documents/bindings/$(localIdClaim())).data.devices;
+    }
+    function isSelf(id) {
+      return signedIdentity() && localIdClaim() == id;
+    }
+    function isParticipant(data, first, second) {
+      return signedIdentity() &&
+        (localIdClaim() == data[first] || localIdClaim() == data[second]);
+    }
+    function validIceRestart(offerer, answerer, activeState) {
+      let old = resource.data;
+      let next = request.resource.data;
+      let changed = next.diff(old).affectedKeys();
+      let generation = old.get('iceRestartGeneration', 0);
+      return old.state == activeState && signedIdentity() &&
+        ((localIdClaim() == offerer && changed.hasOnly(['iceOffererReady']) &&
+            next.iceOffererReady == true) ||
+         (localIdClaim() == answerer && old.get('iceOffererReady', false) == true &&
+            changed.hasOnly(['iceAnswererReady']) &&
+            next.iceAnswererReady == true) ||
+         (old.get('iceOffererReady', false) == true &&
+          old.get('iceAnswererReady', false) == true &&
+          ((localIdClaim() == offerer &&
+            changed.hasOnly(['iceRestartGeneration', 'iceRestartOffer',
+                             'iceRestartAnswer', 'iceRestartAnswerGeneration']) &&
+            next.iceRestartGeneration is int && next.iceRestartGeneration == generation + 1 &&
+            isNonEmptyString(next.iceRestartOffer, 327680) &&
+            !('iceRestartAnswer' in next) && !('iceRestartAnswerGeneration' in next)) ||
+           (localIdClaim() == answerer && generation > 0 &&
+            changed.hasOnly(['iceRestartAnswer', 'iceRestartAnswerGeneration']) &&
+            !('iceRestartAnswer' in old) && next.iceRestartAnswerGeneration is int &&
+            next.iceRestartAnswerGeneration == generation &&
+            isNonEmptyString(next.iceRestartAnswer, 327680)))));
+    }
+
+    function validCallTransition(oldData, newData) {
+      return (oldData.state == 'ringing' &&
+          ((newData.state == 'answered' && localIdClaim() == oldData.calleeId &&
+            newData.diff(oldData).affectedKeys().hasOnly([
+              'state', 'answer', 'answerMode', 'answerSessionId', 'answeredAt'
+            ]) &&
+            newData.answerSessionId == oldData.sessionId &&
+            isNonEmptyString(newData.answer, 327680) &&
+            isNonEmptyString(newData.answerMode, 32) &&
+            isServerTime(newData.answeredAt)) ||
+           (newData.state == 'declined' && localIdClaim() == oldData.calleeId &&
+            newData.diff(oldData).affectedKeys().hasOnly([
+              'state', 'declinedBy', 'declinedSessionId'
+            ]) &&
+            newData.declinedBy == localIdClaim() &&
+            newData.declinedSessionId == oldData.sessionId) ||
+           (newData.state == 'ended' && newData.endedBy == localIdClaim() &&
+            newData.diff(oldData).affectedKeys().hasOnly([
+              'state', 'endedBy', 'endedSessionId', 'endedReason', 'endedAt'
+            ]) &&
+            newData.endedSessionId == oldData.sessionId && isServerTime(newData.endedAt)))) ||
+        (oldData.state == 'answered' && newData.state == 'ended' &&
+          newData.diff(oldData).affectedKeys().hasOnly([
+            'state', 'endedBy', 'endedSessionId', 'endedReason', 'endedAt'
+          ]) &&
+          newData.endedBy == localIdClaim() &&
+          newData.endedSessionId == oldData.sessionId && isServerTime(newData.endedAt));
+    }
+    function validTransferTransition(oldData, newData) {
+      return (localIdClaim() == oldData.receiverId && oldData.state == 'pending' &&
+          ((newData.state == 'accepted' &&
+              newData.diff(oldData).affectedKeys().hasOnly(['state', 'answer']) &&
+              isNonEmptyString(newData.answer, 327680)) ||
+           (newData.state in ['rejected', 'rejected_busy', 'failed'] &&
+              newData.diff(oldData).affectedKeys().hasOnly(['state'])))) ||
+        (localIdClaim() == oldData.senderId &&
+          ((oldData.state == 'pending' && newData.state in ['expired', 'failed'] &&
+              newData.diff(oldData).affectedKeys().hasOnly(['state'])) ||
+           (oldData.state == 'accepted' && newData.state in ['done', 'failed'] &&
+              newData.diff(oldData).affectedKeys().hasOnly(['state'])))) ||
+        (localIdClaim() == oldData.receiverId && oldData.state == 'accepted' &&
+          newData.state in ['done', 'failed'] &&
+          newData.diff(oldData).affectedKeys().hasOnly(['state']));
+    }
 
     // ── /bindings/{localId} ──────────────────────────────────────────────
-    // Read: anyone authenticated (need pubkey to encrypt to a new contact).
-    // Write: ONLY via Cloud Function (admin bypasses rules).
+    // Private membership and device timestamps: Admin SDK only.
     match /bindings/{localId} {
-      allow read: if request.auth != null;
-      allow create, update, delete: if false;
+      allow read, write: if false;
+    }
+
+    // Public binding discovery contains no device membership data.
+    match /bindingPublicKeys/{localId} {
+      allow get: if request.auth != null && isShortId(localId) &&
+        resource.data.keys().hasOnly(['pubkey', 'updatedAt']) &&
+        isNonEmptyString(resource.data.pubkey, 4096) &&
+        resource.data.updatedAt is timestamp;
+      allow list, create, update, delete: if false;
     }
 
     match /users/{userId} {
-      allow get, list: if true;
+      allow get: if signedIdentity() &&
+        resource.data.keys().hasOnly(['id', 'messagePublicKey', 'keyAlgorithm', 'updatedAt']) &&
+        resource.data.keys().hasAll(['id', 'messagePublicKey', 'keyAlgorithm', 'updatedAt']) &&
+        resource.data.id == userId &&
+        isNonEmptyString(resource.data.messagePublicKey, 4096) &&
+        isNonEmptyString(resource.data.keyAlgorithm, 64) &&
+        resource.data.updatedAt is timestamp;
+      allow list: if false;
 
       allow create, update: if isShortId(userId) &&
         request.resource.data.id == userId &&
@@ -55,18 +154,29 @@ service cloud.firestore {
           'id',
           'messagePublicKey',
           'keyAlgorithm',
-          'updatedAt',
-          'fcmToken',
-          'fcmUpdatedAt'
+          'updatedAt'
         ]) &&
-        isOptionalString('messagePublicKey', 4096) &&
-        isOptionalString('keyAlgorithm', 64) &&
-        isOptionalString('fcmToken', 4096) &&
-        (!('updatedAt' in request.resource.data) || isClientMillis(request.resource.data.updatedAt)) &&
-        (!('fcmUpdatedAt' in request.resource.data) || isClientMillis(request.resource.data.fcmUpdatedAt)) &&
-        (!hasLocalIdClaim() || localIdClaim() == userId);
+        request.resource.data.keys().hasAll([
+          'id', 'messagePublicKey', 'keyAlgorithm', 'updatedAt'
+        ]) &&
+        isNonEmptyString(request.resource.data.messagePublicKey, 4096) &&
+        isNonEmptyString(request.resource.data.keyAlgorithm, 64) &&
+        isServerTime(request.resource.data.updatedAt) &&
+        isSelf(userId);
 
       allow delete: if false;
+    }
+
+    match /notificationTokens/{localId}/devices/{uid} {
+      allow get, create, update, delete: if isSelf(localId) &&
+        request.auth.uid == uid &&
+        (request.method == 'delete' || (
+          request.resource.data.keys().hasOnly(['token', 'platform', 'updatedAt']) &&
+          isNonEmptyString(request.resource.data.token, 4096) &&
+          request.resource.data.platform == 'android' &&
+          isServerTime(request.resource.data.updatedAt)
+        ));
+      allow list: if false;
     }
 
     match /photoAccounts/{accountId} {
@@ -75,8 +185,7 @@ service cloud.firestore {
     }
 
     match /messages/{messageId} {
-      allow get, list: if hasLocalIdClaim() &&
-        localIdClaim() == resource.data.to;
+      allow get, list: if isSelf(resource.data.to);
 
       allow create: if request.resource.data.keys().hasOnly([
           'from',
@@ -86,8 +195,10 @@ service cloud.firestore {
           'cipherText',
           'messageAlgorithm',
           'keyAlgorithm',
+          'canonicalMessageId',
           'createdAt',
           'groupId',
+          'groupDocId',
           'replyTo'
         ]) &&
         isShortId(request.resource.data.from) &&
@@ -98,10 +209,17 @@ service cloud.firestore {
         isNonEmptyString(request.resource.data.cipherText, 16384) &&
         request.resource.data.messageAlgorithm == 'AES/GCM/NoPadding' &&
         isNonEmptyString(request.resource.data.keyAlgorithm, 128) &&
-        isClientMillis(request.resource.data.createdAt) &&
+        isOptionalString('canonicalMessageId', 256) &&
+        isServerTime(request.resource.data.createdAt) &&
         isOptionalString('groupId', 128) &&
+        isOptionalString('groupDocId', 128) &&
+        ((!("groupId" in request.resource.data) && !("groupDocId" in request.resource.data)) ||
+          (isGroupId(request.resource.data.groupDocId) &&
+           request.resource.data.groupId == "g:" + request.resource.data.groupDocId &&
+           localIdClaim() in get(/databases/$(database)/documents/groups/$(request.resource.data.groupDocId)).data.members &&
+           request.resource.data.to in get(/databases/$(database)/documents/groups/$(request.resource.data.groupDocId)).data.members)) &&
         isOptionalString('replyTo', 256) &&
-        (!hasLocalIdClaim() || localIdClaim() == request.resource.data.from);
+        isSelf(request.resource.data.from);
 
       allow update: if false;
       // Retained inbox cleanup is performed by the Admin SDK scheduled function.
@@ -110,7 +228,7 @@ service cloud.firestore {
     }
 
     match /calls/{callId} {
-      allow get, list: if true;
+      allow get, list: if isParticipant(resource.data, 'callerId', 'calleeId');
 
       allow create: if request.resource.data.keys().hasOnly([
           'sessionId',
@@ -126,13 +244,16 @@ service cloud.firestore {
         isNonEmptyString(request.resource.data.offer, 327680) &&
         request.resource.data.mode in ['comfy', 'base', 'Xtream'] &&
         request.resource.data.state == 'ringing' &&
-        isClientMillis(request.resource.data.createdAt) &&
-        (!hasLocalIdClaim() || localIdClaim() == request.resource.data.callerId);
+        isServerTime(request.resource.data.createdAt) &&
+        isSelf(request.resource.data.callerId);
 
       allow update: if callParticipant(resource.data) &&
         request.resource.data.callerId == resource.data.callerId &&
         request.resource.data.calleeId == resource.data.calleeId &&
         request.resource.data.sessionId == resource.data.sessionId &&
+        request.resource.data.offer == resource.data.offer &&
+        request.resource.data.mode == resource.data.mode &&
+        request.resource.data.createdAt == resource.data.createdAt &&
         request.resource.data.keys().hasOnly([
           'sessionId',
           'callerId',
@@ -150,7 +271,13 @@ service cloud.firestore {
           'endedReason',
           'endedAt',
           'declinedBy',
-          'declinedSessionId'
+          'declinedSessionId',
+          'iceOffererReady',
+          'iceAnswererReady',
+          'iceRestartGeneration',
+          'iceRestartOffer',
+          'iceRestartAnswer',
+          'iceRestartAnswerGeneration'
         ]) &&
         request.resource.data.state in ['ringing', 'answered', 'ended', 'declined'] &&
         isOptionalString('answer', 327680) &&
@@ -161,16 +288,23 @@ service cloud.firestore {
         isOptionalString('endedReason', 64) &&
         isOptionalString('declinedBy', 32) &&
         isOptionalString('declinedSessionId', 128) &&
-        (!('answeredAt' in request.resource.data) || isClientMillis(request.resource.data.answeredAt)) &&
-        (!('endedAt' in request.resource.data) || isClientMillis(request.resource.data.endedAt)) &&
-        (!hasLocalIdClaim() ||
-          localIdClaim() == resource.data.callerId ||
-          localIdClaim() == resource.data.calleeId);
+        (!('answeredAt' in request.resource.data) ||
+          request.resource.data.answeredAt == resource.data.answeredAt ||
+          isServerTime(request.resource.data.answeredAt)) &&
+        (!('endedAt' in request.resource.data) ||
+          request.resource.data.endedAt == resource.data.endedAt ||
+          isServerTime(request.resource.data.endedAt)) &&
+        isParticipant(resource.data, 'callerId', 'calleeId') &&
+        validCallTransition(resource.data, request.resource.data);
+
+      allow update: if validIceRestart(resource.data.callerId, resource.data.calleeId, 'answered');
 
       allow delete: if false;
 
       match /candidates/{candidateId} {
-        allow get, list: if true;
+        allow get, list: if isParticipant(
+          get(/databases/$(database)/documents/calls/$(callId)).data,
+          'callerId', 'calleeId');
 
         allow create: if request.resource.data.keys().hasOnly([
             'sessionId',
@@ -185,25 +319,52 @@ service cloud.firestore {
           request.resource.data.sdpMLineIndex is int &&
           request.resource.data.sdpMLineIndex >= 0 &&
           isNonEmptyString(request.resource.data.candidate, 4096) &&
-          (!hasLocalIdClaim() || localIdClaim() == request.resource.data.sender);
+          isSelf(request.resource.data.sender) &&
+          request.resource.data.sessionId ==
+            get(/databases/$(database)/documents/calls/$(callId)).data.sessionId &&
+          get(/databases/$(database)/documents/calls/$(callId)).data.state in
+            ['ringing', 'answered'] &&
+          isParticipant(get(/databases/$(database)/documents/calls/$(callId)).data,
+            'callerId', 'calleeId');
 
         allow update, delete: if false;
       }
     }
 
     match /receipts/{msgId} {
-      allow get, list: if true;
+      allow get, list: if isParticipant(resource.data, 'from', 'to');
 
       allow create: if request.resource.data.keys().hasOnly([
-            'from', 'to', 'delivered', 'read', 'createdAt'
+            'from', 'to', 'canonicalMessageId', 'groupId', 'groupDocId',
+            'delivered', 'read', 'createdAt'
           ]) &&
         isShortId(request.resource.data.from) &&
         isShortId(request.resource.data.to) &&
         request.resource.data.from != request.resource.data.to &&
         request.resource.data.delivered == true &&
         request.resource.data.read == false &&
-        isClientMillis(request.resource.data.createdAt) &&
-        (!hasLocalIdClaim() || localIdClaim() == request.resource.data.from);
+        isNonEmptyString(request.resource.data.canonicalMessageId, 256) &&
+        isOptionalString('groupId', 128) &&
+        isOptionalString('groupDocId', 128) &&
+        isServerTime(request.resource.data.createdAt) &&
+        isSelf(request.resource.data.from) &&
+        exists(/databases/$(database)/documents/messages/$(msgId)) &&
+        get(/databases/$(database)/documents/messages/$(msgId)).data.from == request.resource.data.to &&
+        get(/databases/$(database)/documents/messages/$(msgId)).data.to == request.resource.data.from &&
+        (("canonicalMessageId" in get(/databases/$(database)/documents/messages/$(msgId)).data &&
+            get(/databases/$(database)/documents/messages/$(msgId)).data.canonicalMessageId ==
+              request.resource.data.canonicalMessageId) ||
+          (!("canonicalMessageId" in get(/databases/$(database)/documents/messages/$(msgId)).data) &&
+            ((!("groupId" in get(/databases/$(database)/documents/messages/$(msgId)).data) &&
+                request.resource.data.canonicalMessageId == msgId) ||
+              ("groupId" in get(/databases/$(database)/documents/messages/$(msgId)).data &&
+                msgId == request.resource.data.canonicalMessageId + "-" + request.resource.data.from)))) &&
+        ((!("groupId" in get(/databases/$(database)/documents/messages/$(msgId)).data) &&
+            !("groupId" in request.resource.data) && !("groupDocId" in request.resource.data)) ||
+          (get(/databases/$(database)/documents/messages/$(msgId)).data.groupId ==
+             request.resource.data.groupId &&
+           get(/databases/$(database)/documents/messages/$(msgId)).data.groupDocId ==
+             request.resource.data.groupDocId));
 
       allow update: if resource.data.delivered == true &&
         resource.data.read == false &&
@@ -212,14 +373,18 @@ service cloud.firestore {
         request.resource.data.from == resource.data.from &&
         request.resource.data.to == resource.data.to &&
         request.resource.data.createdAt == resource.data.createdAt &&
-        (!hasLocalIdClaim() || localIdClaim() == resource.data.from);
+        request.resource.data.keys().hasOnly([
+          'from', 'to', 'canonicalMessageId', 'groupId', 'groupDocId',
+          'delivered', 'read', 'createdAt'
+        ]) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']) &&
+        isSelf(resource.data.from);
 
-      allow delete: if isShortId(resource.data.to) &&
-        (!hasLocalIdClaim() || localIdClaim() == resource.data.to);
+      allow delete: if isShortId(resource.data.to) && isSelf(resource.data.to);
     }
 
     match /transfers/{transferId} {
-      allow get, list: if true;
+      allow get, list: if isParticipant(resource.data, 'senderId', 'receiverId');
 
       allow create: if request.resource.data.keys().hasOnly([
             'transferId',
@@ -236,8 +401,8 @@ service cloud.firestore {
         request.resource.data.senderId != request.resource.data.receiverId &&
         isNonEmptyString(request.resource.data.offer, 327680) &&
         request.resource.data.state == 'pending' &&
-        isClientMillis(request.resource.data.createdAt) &&
-        (!hasLocalIdClaim() || localIdClaim() == request.resource.data.senderId);
+        isServerTime(request.resource.data.createdAt) &&
+        isSelf(request.resource.data.senderId);
 
       allow update: if resource.data.transferId == transferId &&
         request.resource.data.transferId == resource.data.transferId &&
@@ -252,7 +417,13 @@ service cloud.firestore {
           'offer',
           'state',
           'createdAt',
-          'answer'
+          'answer',
+          'iceOffererReady',
+          'iceAnswererReady',
+          'iceRestartGeneration',
+          'iceRestartOffer',
+          'iceRestartAnswer',
+          'iceRestartAnswerGeneration'
         ]) &&
         request.resource.data.state in [
           'pending',
@@ -264,14 +435,17 @@ service cloud.firestore {
           'rejected_busy'
         ] &&
         isOptionalString('answer', 327680) &&
-        (!hasLocalIdClaim() ||
-          localIdClaim() == resource.data.senderId ||
-          localIdClaim() == resource.data.receiverId);
+        isParticipant(resource.data, 'senderId', 'receiverId') &&
+        validTransferTransition(resource.data, request.resource.data);
+
+      allow update: if validIceRestart(resource.data.senderId, resource.data.receiverId, 'accepted');
 
       allow delete: if false;
 
       match /candidates/{candidateId} {
-        allow get, list: if true;
+        allow get, list: if isParticipant(
+          get(/databases/$(database)/documents/transfers/$(transferId)).data,
+          'senderId', 'receiverId');
 
         allow create: if request.resource.data.keys().hasOnly([
             'sender',
@@ -284,7 +458,11 @@ service cloud.firestore {
           request.resource.data.sdpMLineIndex is int &&
           request.resource.data.sdpMLineIndex >= 0 &&
           isNonEmptyString(request.resource.data.candidate, 4096) &&
-          (!hasLocalIdClaim() || localIdClaim() == request.resource.data.sender);
+          isSelf(request.resource.data.sender) &&
+          get(/databases/$(database)/documents/transfers/$(transferId)).data.state in
+            ['pending', 'accepted'] &&
+          isParticipant(get(/databases/$(database)/documents/transfers/$(transferId)).data,
+            'senderId', 'receiverId');
 
         allow update, delete: if false;
       }
@@ -294,26 +472,11 @@ service cloud.firestore {
     // Lightweight group metadata: name + member list + admin. The members
     // list is what every client reads to discover the group on a new device.
     match /groups/{groupId} {
-      allow get, list: if request.auth != null;
+      allow get, list: if signedIdentity() && localIdClaim() in resource.data.members;
 
-      allow create: if request.resource.data.keys().hasOnly([
-            'name', 'members', 'adminId', 'createdAt'
-          ]) &&
-        isNonEmptyString(request.resource.data.name, 128) &&
-        request.resource.data.members is list &&
-        request.resource.data.members.size() <= 100 &&
-        isShortId(request.resource.data.adminId) &&
-        isClientMillis(request.resource.data.createdAt) &&
-        (!hasLocalIdClaim() || localIdClaim() == request.resource.data.adminId);
-
-      // Only the admin can mutate the group (rename, add/remove members).
-      allow update: if request.resource.data.adminId == resource.data.adminId &&
-        request.resource.data.createdAt == resource.data.createdAt &&
-        request.resource.data.members is list &&
-        request.resource.data.members.size() <= 100 &&
-        (!hasLocalIdClaim() || localIdClaim() == resource.data.adminId);
-
-      allow delete: if (!hasLocalIdClaim() || localIdClaim() == resource.data.adminId);
+      // Firestore Rules cannot validate every list element. Group mutations go
+      // through authenticated Admin callables that validate the full member list.
+      allow create, update, delete: if false;
     }
 
     match /{document=**} {

@@ -7,13 +7,12 @@ import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.*
 import android.media.AudioTrack
-import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.AutomaticGainControl
-import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -32,11 +31,14 @@ import com.example.xxxlinkxxx.BuildConfig
 import com.example.xxxlinkxxx.R
 import com.example.xxxlinkxxx.databinding.ActivityMainBinding
 import com.google.firebase.FirebaseApp
+import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldPath
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreSettings
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.Source
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.*
 import kotlinx.coroutines.tasks.await
@@ -52,12 +54,10 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.spec.X509EncodedKeySpec
 import java.util.Locale
-import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
-import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import java.security.spec.ECGenParameterSpec
@@ -76,8 +76,6 @@ import androidx.core.content.FileProvider
 import androidx.core.view.GravityCompat
 import androidx.drawerlayout.widget.DrawerLayout
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -86,36 +84,45 @@ import com.journeyapps.barcodescanner.ScanOptions
 import kotlin.math.absoluteValue
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
-
-internal fun canonicalCloudMessageId(documentId: String, localId: String, groupId: String?): String =
-    if (groupId.isNullOrBlank()) documentId else documentId.removeSuffix("-$localId")
-
-internal fun shouldProcessRetainedMessage(isPersistedLocally: Boolean): Boolean =
-    !isPersistedLocally
-
-internal fun shouldAcknowledgeCloudMessage(localPersistenceSucceeded: Boolean): Boolean =
-    localPersistenceSucceeded
-
-internal class InFlightMessageDeduplicator {
-    private val ids = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-
-    fun tryStart(id: String): Boolean = ids.add(id)
-
-    fun finish(id: String) {
-        ids.remove(id)
-    }
-}
+import kotlin.coroutines.resume
+import com.example.p2pcodec2.StructuredChatEntry.id as lineMsgId
+import com.example.p2pcodec2.StructuredChatEntry.authorAndBody as parseLineAuthorText
 
 class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private var db: FirebaseFirestore? = null
     private lateinit var peerConnection: PeerConnection
+    @Volatile private var callPeerDisposed = true
     private lateinit var peerFactory: PeerConnectionFactory
     private var voiceChannel: DataChannel? = null
     private var messageChannel: DataChannel? = null
     private lateinit var codec2: Codec2Bridge
     private lateinit var prefs: android.content.SharedPreferences
+    private var secureInitializationStarted = false
+    private var securePrefsUnavailableDialog: AlertDialog? = null
+    private var activityStarted = false
+    private val identityKeyDeriver: IdentityKeyDeriver = LegacyIdentityKeyDeriver()
+    private val backupRepository = BackupRepository()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var updateJob: Job? = null
+    private val updateJobGate: UpdateJobGate
+        get() = PROCESS_UPDATE_JOB_GATE
+    private var updatePromptDialog: AlertDialog? = null
+    private var updateProgressDialog: AlertDialog? = null
+    private var updateUiOwner: Any? = null
+    private val turnCredentialProvider by lazy {
+        TurnCredentialProvider(TurnCredentialFetcher {
+            @Suppress("UNCHECKED_CAST")
+            (com.google.firebase.functions.FirebaseFunctions.getInstance()
+                .getHttpsCallable("getTurnCredentials")
+                .call()
+                .await()
+                .data as? Map<*, *>) ?: error("invalid TURN response")
+        })
+    }
+    @Volatile private var callIceRenewal: PeerIceRenewal? = null
+    @Volatile private var photoIceRenewal: PeerIceRenewal? = null
+    @Volatile private var photoRecoveryJob: Job? = null
     private val listeners = mutableListOf<ListenerRegistration>()
     private var incomingListener: ListenerRegistration? = null
     private var messageInboxListener: ListenerRegistration? = null
@@ -136,11 +143,18 @@ class MainActivity : AppCompatActivity() {
     private var recording = false
     private var recordJob: Job? = null
     private var playJob: Job? = null
-    private var audioRecord: AudioRecord? = null
-    private var audioTrack: AudioTrack? = null
-    private var noiseSuppressor: NoiseSuppressor? = null
-    private var acousticEchoCanceler: AcousticEchoCanceler? = null
-    private var automaticGainControl: AutomaticGainControl? = null
+    @Volatile
+    private var codec2AudioSession: Codec2AudioSession? = null
+    private var foregroundCallOwner: IdentityOperationOwner? = null
+    private val audioServiceFailureReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != CallForegroundService.ACTION_AUDIO_FAILED) return
+            val operation = intent.getStringExtra(CallForegroundService.EXTRA_OWNER) ?: return
+            val generation = intent.getLongExtra(CallForegroundService.EXTRA_GENERATION, 0L)
+            val owner = IdentityOperationOwner(IdentityNetworkLease(generation), operation)
+            if (ownerIsValid(owner, callOwnerId())) audioFailed(IllegalStateException("Foreground audio service unavailable"))
+        }
+    }
     private var localWebRtcAudioSource: AudioSource? = null
     private var localWebRtcAudioTrack: org.webrtc.AudioTrack? = null
     private var audioManager: AudioManager? = null
@@ -148,9 +162,8 @@ class MainActivity : AppCompatActivity() {
     private var micMuted = false
     private var speakerEnabled = true
     private var callStartedAtMs = 0L
-    private val voiceJitterBuffer = TreeMap<Int, ByteArray>()
-    private var txVoiceSeq = 0
-    private var rxVoiceSeq: Int? = null
+    @Volatile
+    private var voiceSession = VoiceSession()
     private enum class MsgStatus { SENT, DELIVERED, READ }
     private enum class PhotoState { OK, PENDING, FAILED }
 
@@ -159,14 +172,78 @@ class MainActivity : AppCompatActivity() {
     // and Firestore listener thread (processReceiptDoc). Plain mutableMapOf would
     // throw ConcurrentModificationException during renderChatMessages iteration.
     private val messageLogs = java.util.concurrent.ConcurrentHashMap<String, StringBuilder>()
-    private val pendingMessages = java.util.concurrent.ConcurrentHashMap<String, String>()
     private var chatDividerLineIndex = -1   // index where "new messages" start; -1 = no divider
     private val messageStatuses = java.util.concurrent.ConcurrentHashMap<String, MsgStatus>()
     private val incomingMsgIds  = java.util.concurrent.ConcurrentHashMap<String, MutableList<String>>()
-    private val pendingCloudReadReceipts = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+    private val pendingCloudReadReceipts = mutableMapOf<String, MutableSet<String>>()
+    private val pendingCloudReadReceiptsLock = Any()
+    private val deletedCloudMessageIdsLock = Any()
     private val receivedMessageIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
-    private val processingCloudMessages = InFlightMessageDeduplicator()
+    private val processingCloudMessages = CloudWorkGate<String>()
+    private val processingCloudCanonicalMessages = CloudWorkGate<Pair<String, String>>()
+    private val cloudMessageSyncLock = Any()
+    private var cloudMessageSyncJob: Job? = null
+    private var cloudInboxProgress: InboxReconciliation<DocumentSnapshot>? = null
+    private val deliveryCommitLock = Any()
+    // Main-thread state. The durable queue contains only recipients still awaiting confirmation.
+    private val groupRetryAfter = mutableMapOf<String, Long>()
+    private val groupWritesInFlight = mutableSetOf<String>()
+    private val cloudDeliveryReceiptOutbox by lazy {
+        CloudDeliveryReceiptOutbox(
+            read = { prefs.getString(KEY_CLOUD_DELIVERY_RECEIPT_OUTBOX, null) },
+            store = CloudReceiptStateStore { encoded ->
+                prefs.edit().putString(KEY_CLOUD_DELIVERY_RECEIPT_OUTBOX, encoded).commit()
+            }
+        )
+    }
     private val messageSeqCounter = AtomicInteger(0)
+    private fun incomingTextMessageProcessor(lease: IdentityNetworkLease) =
+        IncomingTextMessageProcessor(
+            decoder = IncomingTextPayloadDecoder { encoded ->
+                String(Base64.decode(encoded, Base64.NO_WRAP), Charsets.UTF_8)
+            },
+            persistedLookup = IncomingTextPersistedLookup { chatId, messageId ->
+                hasPersistedChatMessage(chatId, messageId)
+            },
+            persistence = IncomingMessagePersistence { request ->
+                appendMessage(
+                    request.chatId,
+                    request.author,
+                    request.text,
+                    request.messageId,
+                    replyToMsgId = request.replyToMessageId,
+                    requireCommit = true
+                )
+            },
+            replayGate = IncomingTextReplayGate(::isAcceptedByReplayCounter),
+            postCommitMarker = IncomingTextPostCommitMarker(::markIncomingTextCommitted),
+            packetSender = IncomingTextPacketSender { packet -> sendMessagePacket(packet) },
+            onPersisted = { request -> onIncomingTextPersisted(request, lease) },
+            operationAllowed = { identityLeaseIsValid(lease) }
+        )
+    private val incomingPhotoFileStore by lazy {
+        DurableIncomingPhotoFileStore(File(filesDir, "photos"))
+    }
+    private fun incomingPhotoCompletionProcessor(lease: IdentityNetworkLease) =
+        IncomingPhotoCompletionProcessor(
+            persistedLookup = IncomingPhotoPersistedLookup { chatId, transferId ->
+                hasPersistedChatMessage(chatId, transferId)
+            },
+            historyPersistence = IncomingPhotoHistoryPersistence { request ->
+                appendMessage(
+                    request.chatId,
+                    contactName(request.chatId),
+                    "[PHOTO:${request.finalPath}]",
+                    msgId = request.transferId,
+                    requireCommit = true
+                )
+            },
+            // Best-effort as before: sendPhotoControlPacket logs/swallows channel failure.
+            // ACK_SEND_FAILED is observable only with a transport that throws (unit tests).
+            packetSender = IncomingPhotoPacketSender(::sendPhotoControlPacket),
+            onPersisted = { request -> onIncomingPhotoPersisted(request, lease) },
+            operationAllowed = { identityLeaseIsValid(lease) }
+        )
     private var coreStarted = false
     private var currentVoiceMode = VoiceMode.COMFY
 
@@ -194,11 +271,15 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var answerProcessed = false
     @Volatile private var offerProcessed = false
     @Volatile private var myEcKeyPair: KeyPair? = null
+    @Volatile private var identityPublicKeyPair: KeyPair? = null
+    @Volatile private var identityDecryptionKeyPairs: List<KeyPair> = emptyList()
+    @Volatile private var identityMigrationReady = false
+    private val identityNetworkLifecycle = IdentityNetworkLifecycle()
+    private var identityMigrationRuntime: IdentityMigrationRuntime? = null
+    private var identityMigrationJob: Job? = null
     private val processedCandidateIds: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
-    private var voiceSent = 0
-    private var voiceReceived = 0
-    private var voicePlayed = 0
     @Volatile private var currentSessionId: String? = null
+    @Volatile private var pendingCallSetupOwnerId: String? = null
     private val dismissedIncomingSessions = mutableSetOf<String>()
     private val photoAuthPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri?.let { authenticateWithPhoto(it) }
@@ -227,6 +308,7 @@ class MainActivity : AppCompatActivity() {
     private var assemblingChatId: String? = null
     private var assemblingChunks: Array<ByteArray?>? = null
     private var assemblingExpected: Int = 0
+    private var assemblingEncryptedBytes: Int = 0
     private var assemblingKey: ByteArray? = null
     private var assemblingIv: ByteArray? = null
     // Watchdog: aborts a stalled receive after PHOTO_RECEIVE_TIMEOUT_MS of inactivity
@@ -255,17 +337,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private var pendingBackupPhotoSecret: ByteArray? = null
+    private var pendingBackupSecret: ByteArray? = null
     private var pendingRestoreUri: android.net.Uri? = null
 
     private val backupFileLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
-        uri?.let { fileUri ->
-            pendingBackupPhotoSecret?.let { secret ->
-                doExportBackup(fileUri, secret)
-                pendingBackupPhotoSecret = null
-            }
+        val secret = pendingBackupSecret
+        pendingBackupSecret = null
+        if (uri != null && secret != null) {
+            doExportBackup(uri, secret)
+        } else {
+            secret?.fill(0)
         }
     }
 
@@ -296,6 +379,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ContextCompat.registerReceiver(this, audioServiceFailureReceiver,
+            IntentFilter(CallForegroundService.ACTION_AUDIO_FAILED), ContextCompat.RECEIVER_NOT_EXPORTED)
+
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         createNotificationChannel()
@@ -315,9 +401,37 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        // EncryptedSharedPreferences (Keystore-wrapped AES-256-GCM master key) for
-        // all on-disk state. Migrates legacy plain prefs once at first launch.
-        prefs = com.example.p2pcodec2.SecurePrefs.get(this)
+        openSecurePrefsAndInitialize()
+    }
+
+    private fun openSecurePrefsAndInitialize() {
+        when (val result = SecurePrefs.open(this)) {
+            is SecurePrefsResult.Open -> {
+                securePrefsUnavailableDialog?.dismiss()
+                securePrefsUnavailableDialog = null
+                if (!secureInitializationStarted) {
+                    secureInitializationStarted = true
+                    initializeAfterSecurePrefs(result.prefs)
+                }
+            }
+            is SecurePrefsResult.Unavailable -> showSecurePrefsUnavailable()
+        }
+    }
+
+    private fun showSecurePrefsUnavailable() {
+        if (securePrefsUnavailableDialog?.isShowing == true || isFinishing) return
+        securePrefsUnavailableDialog = AlertDialog.Builder(this)
+            .setTitle("Secure storage unavailable")
+            .setMessage("Your account data is locked. No data was changed. Retry after unlocking the device, or close the app.")
+            .setCancelable(false)
+            .setPositiveButton("Retry") { _, _ -> openSecurePrefsAndInitialize() }
+            .setNegativeButton("Close") { _, _ -> finish() }
+            .create()
+            .also { it.show() }
+    }
+
+    private fun initializeAfterSecurePrefs(openPrefs: android.content.SharedPreferences) {
+        prefs = openPrefs
         initFirebase()
         currentVoiceMode.codec2Mode?.let { codec2 = Codec2Bridge(it) }
         binding.btnChooseAuthPhoto.setOnClickListener {
@@ -351,6 +465,14 @@ class MainActivity : AppCompatActivity() {
                 showPhotoAuthScreen()
             }
         }
+        if (activityStarted) applyStartedStateAfterSecureInitialization()
+    }
+
+    private fun applyStartedStateAfterSecureInitialization() {
+        appInForeground = true
+        NotificationForegroundState.onStarted(this)
+        clearNotificationBadges()
+        checkAndShowLockScreen()
     }
 
     private fun continueWithLocalIdentity(id: String) {
@@ -371,12 +493,16 @@ class MainActivity : AppCompatActivity() {
         // backward compat until user goes through the migration screen).
         if (authVersion >= 2 && v2SecretB64 != null) {
             ioScope.launch {
-                myEcKeyPair = deriveEcKeyPair(b64decode(v2SecretB64))
+                val legacy = identityKeyDeriver.deriveEcKeyPair(b64decode(v2SecretB64))
+                myEcKeyPair = legacy
+                identityDecryptionKeyPairs = listOf(legacy)
                 withContext(Dispatchers.Main) { startCore() }
             }
         } else if (v1SecretB64 != null) {
             ioScope.launch {
-                myEcKeyPair = deriveEcKeyPair(b64decode(v1SecretB64))
+                val legacy = identityKeyDeriver.deriveEcKeyPair(b64decode(v1SecretB64))
+                myEcKeyPair = legacy
+                identityDecryptionKeyPairs = listOf(legacy)
                 withContext(Dispatchers.Main) { startCore() }
             }
         } else {
@@ -408,6 +534,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun doLogout() {
         // Stop ongoing background work
+        identityMigrationJob?.cancel()
+        identityMigrationJob = null
+        identityMigrationRuntime = null
+        deactivateIdentityNetwork()
         messagePollJob?.cancel()
         messagePollJob = null
         cancelCallTimeout()
@@ -432,15 +562,18 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        appInForeground = true
-        prefs.edit().putBoolean(KEY_APP_IN_FOREGROUND, true).apply()
-        clearNotificationBadges()
-        checkAndShowLockScreen()
+        activityStarted = true
+        if (!::prefs.isInitialized) return
+        applyStartedStateAfterSecureInitialization()
+        if (identityNetworkLifecycle.isActive) {
+            requestCloudMessageSync(captureIdentityLease())
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (!::prefs.isInitialized) return
         if (intent.action == CallForegroundService.ACTION_END_CALL) {
             disconnectCall()
             return
@@ -453,14 +586,22 @@ class MainActivity : AppCompatActivity() {
             openChat(id)
         }
         intent.getStringExtra("messageId")?.takeIf { it.isNotBlank() }?.let { id ->
-            fetchCloudMessage(id)
-            intent.removeExtra("messageId")
+            if (identityNetworkLifecycle.isActive) {
+                fetchCloudMessage(id)
+                intent.removeExtra("messageId")
+            }
         }
     }
 
     override fun onStop() {
+        NotificationForegroundState.onStopped(this)
+        activityStarted = false
+        cancelUpdateOperation()
+        if (!::prefs.isInitialized) {
+            super.onStop()
+            return
+        }
         appInForeground = false
-        prefs.edit().putBoolean(KEY_APP_IN_FOREGROUND, false).apply()
         // Lock app when going to background (require PIN/biometric on next foreground)
         if (prefs.getBoolean(KEY_APP_LOCK_ENABLED, false)) {
             appUnlocked = false
@@ -509,8 +650,7 @@ class MainActivity : AppCompatActivity() {
             }
             .addOnFailureListener { e ->
                 // Most likely Anonymous sign-in is disabled in Firebase Console.
-                // Old rules still allow unauthenticated writes during the grace
-                // window, so we keep working — security upgrade just stalls.
+                // Network access remains fail-closed until authentication succeeds.
                 Log.w(TAG, "Firebase Auth signIn failed: ${e.message}")
             }
     }
@@ -566,60 +706,47 @@ class MainActivity : AppCompatActivity() {
 
     /** Called once auth is established. Triggers bindLocalId if we have an identity. */
     private fun onAuthReady() {
-        // Defer until both authUid and EC keypair + localId are ready.
         if (authUid == null || localId.isBlank() || myEcKeyPair == null) return
-        bindLocalIdOnce()
-    }
-
-    @Volatile private var bindingInFlight = false
-    @Volatile private var localIdBound = false
-
-    private fun bindLocalIdOnce() {
-        if (bindingInFlight || localIdBound) return
-        val uid = authUid ?: return
-        val kp = myEcKeyPair ?: return
-        val id = localId.takeIf { it.isNotBlank() } ?: return
-        bindingInFlight = true
-        ioScope.launch {
-            runCatching {
-                val pubkey = b64(kp.public.encoded)
-                // ts is included in the signed blob so the server can enforce a
-                // freshness window (±60s). Closes the bindLocalId replay-window
-                // gap and is mandatory in the server fix that re-introduces
-                // stored-pubkey verification for key rotation.
-                val ts = System.currentTimeMillis()
-                val message = "$id\n$uid\n$ts".toByteArray(Charsets.UTF_8)
-                val sig = java.security.Signature.getInstance("SHA256withECDSA").apply {
-                    initSign(kp.private)
-                    update(message)
+        if (identityMigrationJob?.isActive == true || identityMigrationReady) return
+        val runtime = identityMigrationRuntime ?: createIdentityMigrationRuntime().also {
+            identityMigrationRuntime = it
+        }
+        identityMigrationJob = ioScope.launch {
+            while (isActive && !identityMigrationReady) {
+                val uid = authUid ?: return@launch
+                val legacy = myEcKeyPair ?: return@launch
+                val accountMaster = prefs.getString(KEY_V2_CRYPTO_SECRET, null)
+                    ?.let { encoded -> runCatching { b64decode(encoded) }.getOrNull() }
+                    ?.takeIf { it.size == 32 }
+                val result = runtime.run(accountMaster, localId, uid, legacy)
+                if (result.isNetworkReady) {
+                    withContext(Dispatchers.Main) {
+                        // Publish one coherent identity snapshot, then issue its lease.
+                        identityPublicKeyPair = result.publicKeyPair
+                        identityDecryptionKeyPairs = result.decryptionKeyPairs
+                        identityMigrationReady = true
+                        localIdBound = true
+                        activateIdentityNetwork()
+                        binding.status.setText(R.string.identity_verified)
+                    }
+                    return@launch
                 }
-                val signature = b64(sig.sign())
-                val functions = com.google.firebase.functions.FirebaseFunctions.getInstance()
-                val data = hashMapOf(
-                    "localId" to id,
-                    "pubkey" to pubkey,
-                    "signature" to signature,
-                    "ts" to ts
-                )
-                val result = functions.getHttpsCallable("bindLocalId")
-                    .call(data).await()
-                Log.d(TAG, "bindLocalId ok: ${result.data}")
-                // Refresh ID token so the new custom claim {localId} is picked up
-                // by subsequent Firestore requests.
-                com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
-                    ?.getIdToken(true)?.await()
-                localIdBound = true
-                // Reattach after claim refresh if the first receiver-scoped listener
-                // was rejected while bindLocalId was still in flight.
-                if (coreStarted) {
-                    withContext(Dispatchers.Main) { startMessagePolling() }
+                withContext(Dispatchers.Main) {
+                    deactivateIdentityNetwork()
+                    binding.status.text = if (result.migration.outcome == IdentityMigrationOutcome.LOCKED) {
+                        "Identity verification locked. Restore account access, then retry."
+                    } else {
+                        "Identity verification unavailable. Retrying..."
+                    }
+                    binding.btnSend.isEnabled = false
                 }
-            }.onFailure { e ->
-                Log.w(TAG, "bindLocalId failed: ${e.message}")
+                if (result.migration.outcome == IdentityMigrationOutcome.LOCKED) return@launch
+                delay(IDENTITY_MIGRATION_RETRY_MS)
             }
-            bindingInFlight = false
         }
     }
+
+    @Volatile private var localIdBound = false
 
     private fun startCore() {
         if (coreStarted) return
@@ -639,12 +766,7 @@ class MainActivity : AppCompatActivity() {
         resetPeerConnection(createLocalChannels = false)
         bindUI()
         requestNotificationPermissionIfNeeded()
-        publishPublicMessageKey()
-        syncFcmRegistrationToken()
-        listenIncomingCalls()
-        listenIncomingPhotoTransfers()
-        startMessagePolling()
-        resumeAllGroupListeners()
+        if (identityMigrationReady) activateIdentityNetwork()
         BackupWorker.schedule(this)
         // Notification cold-launch: if the user tapped a chat notification
         // before MainActivity existed, the launching Intent carries openChatId.
@@ -653,23 +775,78 @@ class MainActivity : AppCompatActivity() {
             openChat(id)
             intent.removeExtra("openChatId")
         }
+        startUpdateOperation(UpdateCheckKind.AUTO, fromUser = false, delayMs = 8_000L)
+    }
+
+    private fun activateIdentityNetwork() {
+        if (!coreStarted || !identityMigrationReady || identityPublicKeyPair == null) return
+        if (identityNetworkLifecycle.update(true) != IdentityNetworkTransition.ATTACH) return
+        publishPublicMessageKey()
+        syncFcmRegistrationToken()
+        listenIncomingCalls()
+        listenIncomingPhotoTransfers()
+        startMessagePolling()
+        resumeAllGroupListeners()
+        // A cold notification message stays queued until portable identity is ready.
         intent?.getStringExtra("messageId")?.takeIf { it.isNotBlank() }?.let { id ->
             fetchCloudMessage(id)
             intent.removeExtra("messageId")
         }
-        // Silent background update check — shows dialog only if update found
-        ioScope.launch {
-            kotlinx.coroutines.delay(8_000)
-            runCatching {
-                val info = fetchLatestRelease() ?: return@launch
-                if (isNewerVersion(info.tagName, BuildConfig.VERSION_NAME)) {
-                    withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        showUpdateDialog(info, BuildConfig.VERSION_NAME)
-                    }
-                }
-            }
-        }
     }
+
+    private fun deactivateIdentityNetwork() {
+        // Invalidate secrets and identity lease first. Queued TURN/network callbacks become stale.
+        turnCredentialProvider.invalidate()
+        val transition = identityNetworkLifecycle.reset()
+        callIceRenewal?.close()
+        callIceRenewal = null
+        closePhotoIceRenewal()
+        identityMigrationReady = false
+        identityPublicKeyPair = null
+        identityDecryptionKeyPairs = emptyList()
+        localIdBound = false
+        synchronized(cloudMessageSyncLock) {
+            cloudMessageSyncJob?.cancel()
+            cloudMessageSyncJob = null
+            cloudInboxProgress = null
+        }
+        if (transition != IdentityNetworkTransition.DETACH) return
+        incomingListener?.remove()
+        incomingListener = null
+        incomingTransferListener?.remove()
+        incomingTransferListener = null
+        messageInboxListener?.remove()
+        messageInboxListener = null
+        messagePollJob?.cancel()
+        messagePollJob = null
+        groupListeners.values.forEach { it.remove() }
+        groupListeners.clear()
+        cancelCallTimeout()
+        stopIncomingRing()
+        stopAudio()
+        disposeLocalWebRtcAudio()
+        removeListeners()
+        pendingIncomingCall = null
+        dismissedIncomingSessions.clear()
+        voiceChannel?.close()
+        messageChannel?.close()
+        voiceChannel = null
+        messageChannel = null
+        disposeCallPeer()
+        clearCallState()
+        cleanupPhotoTransfer()
+    }
+
+    private fun captureIdentityLease(): IdentityNetworkLease? = identityNetworkLifecycle.capture()
+
+    private fun identityLeaseIsValid(lease: IdentityNetworkLease?): Boolean =
+        identityNetworkLifecycle.isValid(lease)
+
+    private fun callOwnerId(callId: String? = currentCallId, sessionId: String? = currentSessionId): String? =
+        if (callId == null || sessionId == null) null else "$callId/$sessionId"
+
+    private fun ownerIsValid(owner: IdentityOperationOwner, currentId: String?): Boolean =
+        owner.isValid(identityNetworkLifecycle, currentId)
 
     private fun hasRecordAudioPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
@@ -763,11 +940,11 @@ class MainActivity : AppCompatActivity() {
             } else {
                 AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
             }
-            findOutputDevice(preferredType)?.let { audioTrack?.preferredDevice = it }
+            findOutputDevice(preferredType)?.let { codec2AudioSession?.track?.preferredDevice = it }
         }
         Log.d(
             LOG_TAG,
-            "route speaker=$speakerEnabled mode=${am.mode} speakerphone=${am.isSpeakerphoneOn} trackDevice=${audioTrack?.preferredDevice?.type}"
+            "route speaker=$speakerEnabled mode=${am.mode} speakerphone=${am.isSpeakerphoneOn} trackDevice=${codec2AudioSession?.track?.preferredDevice?.type}"
         )
         updateActiveCallButtons()
     }
@@ -805,81 +982,108 @@ class MainActivity : AppCompatActivity() {
         PeerConnection.IceServer.builder("stun:stun3.l.google.com:19302").createIceServer()
     )
 
-    private fun meteredTurnServers(vararg urls: String): List<PeerConnection.IceServer> {
-        if (BuildConfig.TURN_USERNAME.isBlank() || BuildConfig.TURN_PASSWORD.isBlank()) {
-            return emptyList()
-        }
-        return urls.map { meteredTurnServer(it) }
+    private fun iceServers(result: TurnCredentialResult?): List<PeerConnection.IceServer> {
+        val bundle = (result as? TurnCredentialResult.RelayAvailable)?.bundle
+        val relay = bundle?.urls
+            ?.map { url ->
+                PeerConnection.IceServer.builder(url)
+                    .setUsername(bundle.username)
+                    .setPassword(bundle.credential)
+                    .createIceServer()
+            }
+            .orEmpty()
+        return relay + stunIceServers()
     }
 
-    private fun defaultIceServers(): List<PeerConnection.IceServer> =
-        listOf(PeerConnection.IceServer.builder("stun:stun.relay.metered.ca:80").createIceServer()) +
-            meteredTurnServers(
-                "turn:global.relay.metered.ca:80",
-                "turn:global.relay.metered.ca:80?transport=tcp",
-                "turn:global.relay.metered.ca:443",
-                "turns:global.relay.metered.ca:443?transport=tcp"
-            ) +
-            listOf(
-                PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-                PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
-                PeerConnection.IceServer.builder("stun:stun2.l.google.com:19302").createIceServer(),
-                PeerConnection.IceServer.builder("stun:stun3.l.google.com:19302").createIceServer()
-            )
+    private fun peerIceConfig(
+        result: TurnCredentialResult?,
+        candidatePoolSize: Int = 0
+    ) = PeerConnection.RTCConfiguration(iceServers(result)).apply {
+        continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+        iceCandidatePoolSize = candidatePoolSize
+    }
 
-    private fun photoIceServers(): List<PeerConnection.IceServer> =
-        listOf(PeerConnection.IceServer.builder("stun:stun.relay.metered.ca:80").createIceServer()) +
-            meteredTurnServers(
-                "turn:global.relay.metered.ca:80",
-                "turn:global.relay.metered.ca:443"
-            ) +
-            listOf(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
+    private fun showRelayOutcomeIfUnavailable(result: TurnCredentialResult) {
+        val unavailable = result as? TurnCredentialResult.RelayUnavailable ?: return
+        Log.w(TAG, "TURN relay unavailable: ${unavailable.reason}; using STUN-only")
+        Toast.makeText(this, "Relay unavailable — trying direct connection", Toast.LENGTH_SHORT).show()
+    }
 
-    private fun initPeerConnection(createLocalChannels: Boolean) {
+    private fun initPeerConnection(
+        createLocalChannels: Boolean,
+        lease: IdentityNetworkLease? = captureIdentityLease(),
+        callOwner: IdentityOperationOwner? = null,
+        turnResult: TurnCredentialResult? = null
+    ): Boolean {
         val firestore = db
-        val rtcConfig = PeerConnection.RTCConfiguration(defaultIceServers()).apply {
-            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-            iceCandidatePoolSize = 4
-        }
+        val rtcConfig = peerIceConfig(turnResult, candidatePoolSize = 4)
+        var attachedPeer: PeerConnection? = null
 
         val pc = peerFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onDataChannel(dc: DataChannel) {
+                if (!identityLeaseIsValid(lease) ||
+                    (callOwner != null && !ownerIsValid(callOwner, callOwnerId()))) {
+                    dc.close()
+                    return
+                }
                 when (dc.label()) {
                     "voice" -> {
                         voiceChannel = dc
-                        setupVoiceReceiver(dc)
+                        setupVoiceReceiver(dc, callOwner)
                     }
                     "messages" -> {
                         messageChannel = dc
-                        setupMessageReceiver(dc)
+                        setupMessageReceiver(dc, lease, callOwner)
                     }
                 }
             }
             override fun onIceCandidate(cand: IceCandidate) {
+                if (!identityLeaseIsValid(lease)) return
+                if (callOwner != null && !ownerIsValid(callOwner, callOwnerId())) return
+                if (callIceRenewal?.usesCompleteSdp == true) return
                 val sessionId = currentSessionId ?: return
                 val callId = currentCallId ?: return
                 firestore?.collection("calls")?.document(callId)
                     ?.collection("candidates")
                     ?.add(
-                        mapOf(
-                            "sessionId" to sessionId,
-                            "sender" to localId,
-                            "sdpMid" to cand.sdpMid,
-                            "sdpMLineIndex" to cand.sdpMLineIndex,
-                            "candidate" to cand.sdp
+                        SignalingDocuments.callCandidate(
+                            sessionId = sessionId,
+                            sender = localId,
+                            sdpMid = cand.sdpMid,
+                            sdpMLineIndex = cand.sdpMLineIndex,
+                            candidate = cand.sdp
                         )
                     )
             }
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
             override fun onSignalingChange(p0: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(p0: PeerConnection.IceConnectionState?) {
+                if (!identityLeaseIsValid(lease)) return
+                if (callOwner == null || !ownerIsValid(callOwner, callOwnerId())) return
                 updateDebugStatus("ice=$p0")
             }
             override fun onConnectionChange(p0: PeerConnection.PeerConnectionState?) {
+                if (!identityLeaseIsValid(lease)) return
+                if (callOwner != null && !ownerIsValid(callOwner, callOwnerId())) return
                 if (p0 == PeerConnection.PeerConnectionState.CONNECTED) {
-                    cancelCallTimeout()
-                    if (currentVoiceMode.webRtcAudio) startWebRtcAudio()
-                    runOnUiThread { showActiveCallScreen() }
+                    runOnUiThread {
+                        val connectedPeer = attachedPeer ?: return@runOnUiThread
+                        if (callOwner == null || peerConnection !== connectedPeer ||
+                            !ownerIsValid(callOwner, callOwnerId())
+                        ) return@runOnUiThread
+                        cancelCallTimeout()
+                        if (currentVoiceMode.webRtcAudio) startAudio() else showActiveCallScreen()
+                        val callId = currentCallId
+                        if (callIceRenewal == null && callId != null && firestore != null && turnResult != null) {
+                            callIceRenewal = PeerIceRenewal(
+                                ioScope, connectedPeer, firestore.collection("calls").document(callId),
+                                "answered", createLocalChannels, turnCredentialProvider,
+                                callOwner.lease.generation, turnResult,
+                                isCurrent = { peerConnection === connectedPeer && ownerIsValid(callOwner, callOwnerId()) },
+                                configuration = { result -> peerIceConfig(result, candidatePoolSize = 4) }
+                            )
+                        }
+                    }
                 }
                 updateDebugStatus("pc=$p0")
             }
@@ -888,6 +1092,8 @@ class MainActivity : AppCompatActivity() {
             override fun onAddStream(p0: MediaStream?) {}
             override fun onRemoveStream(p0: MediaStream?) {}
             override fun onAddTrack(p0: RtpReceiver?, p1: Array<out MediaStream>?) {
+                if (!identityLeaseIsValid(lease)) return
+                if (callOwner != null && !ownerIsValid(callOwner, callOwnerId())) return
                 (p0?.track() as? org.webrtc.AudioTrack)?.setEnabled(true)
                 Log.d(LOG_TAG, "remote audio track added kind=${p0?.track()?.kind()}")
             }
@@ -895,12 +1101,21 @@ class MainActivity : AppCompatActivity() {
         }) ?: run {
             Log.e(TAG, "initPeerConnection: createPeerConnection returned null")
             runOnUiThread { Toast.makeText(this, "WebRTC init failed", Toast.LENGTH_SHORT).show() }
-            return
+            return false
         }
+        attachedPeer = pc
         peerConnection = pc
+        callPeerDisposed = false
 
-        if (currentVoiceMode.webRtcAudio) {
-            attachLocalWebRtcAudio()
+        if (callOwner != null && currentVoiceMode.webRtcAudio) {
+            try {
+                attachLocalWebRtcAudio()
+            } catch (error: Exception) {
+                Log.w(TAG, "Could not attach call audio", error)
+                disposeCallPeer()
+                runOnUiThread { Toast.makeText(this, R.string.call_audio_unavailable, Toast.LENGTH_SHORT).show() }
+                return false
+            }
         }
 
         if (createLocalChannels) {
@@ -913,10 +1128,11 @@ class MainActivity : AppCompatActivity() {
                 if (vc == null) {
                     Log.e(TAG, "createDataChannel(voice) returned null — aborting setup")
                     runOnUiThread { Toast.makeText(this, "Voice channel init failed", Toast.LENGTH_SHORT).show() }
-                    return
+                    disposeCallPeer()
+                    return false
                 }
                 voiceChannel = vc
-                setupVoiceReceiver(vc)
+                setupVoiceReceiver(vc, callOwner)
             }
 
             val messageInit = DataChannel.Init().apply {
@@ -926,26 +1142,21 @@ class MainActivity : AppCompatActivity() {
             if (mc == null) {
                 Log.e(TAG, "createDataChannel(messages) returned null — aborting setup")
                 runOnUiThread { Toast.makeText(this, "Message channel init failed", Toast.LENGTH_SHORT).show() }
-                return
+                disposeCallPeer()
+                return false
             }
             messageChannel = mc
-            setupMessageReceiver(mc)
+            setupMessageReceiver(mc, lease, callOwner)
         }
+        return true
     }
-
-    private fun meteredTurnServer(url: String): PeerConnection.IceServer =
-        PeerConnection.IceServer.builder(url)
-            .setUsername(BuildConfig.TURN_USERNAME)
-            .setPassword(BuildConfig.TURN_PASSWORD)
-            .createIceServer()
 
     private fun createPhotoPeerConnection(
         label: String,
-        observer: PeerConnection.Observer
+        observer: PeerConnection.Observer,
+        turnResult: TurnCredentialResult
     ): PeerConnection? {
-        val primaryConfig = PeerConnection.RTCConfiguration(photoIceServers()).apply {
-            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-        }
+        val primaryConfig = peerIceConfig(turnResult)
         val primary = runCatching {
             peerFactory.createPeerConnection(primaryConfig, observer)
         }.getOrElse { e ->
@@ -955,9 +1166,7 @@ class MainActivity : AppCompatActivity() {
         if (primary != null) return primary
 
         Log.w(TAG, "$label: primary photo PeerConnection returned null, retrying with STUN-only config")
-        val fallbackConfig = PeerConnection.RTCConfiguration(stunIceServers()).apply {
-            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-        }
+        val fallbackConfig = peerIceConfig(null)
         return runCatching {
             peerFactory.createPeerConnection(fallbackConfig, observer)
         }.getOrElse { e ->
@@ -982,7 +1191,7 @@ class MainActivity : AppCompatActivity() {
             text = localId
             gravity = Gravity.CENTER
             textSize = 20f
-            setTextColor(0xFF000000.toInt())
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
             typeface = android.graphics.Typeface.MONOSPACE
             setPadding(0, (12 * dp).toInt(), 0, 0)
         }
@@ -1079,7 +1288,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnMuteMic.setOnClickListener {
             micMuted = !micMuted
             localWebRtcAudioTrack?.setEnabled(!micMuted)
-            Log.d(LOG_TAG, "mic toggled muted=$micMuted recording=$recording sent=$voiceSent recv=$voiceReceived played=$voicePlayed")
+            Log.d(LOG_TAG, "mic toggled muted=$micMuted recording=$recording sent=${voiceSession.sent} recv=${voiceSession.received} played=${voiceSession.played}")
             updateDebugStatus(if (micMuted) "mic muted" else "mic on")
             updateActiveCallButtons()
         }
@@ -1092,6 +1301,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnSend.setOnClickListener { sendMessage() }
         binding.btnCancelReply.setOnClickListener { cancelReply() }
         binding.btnAttachPhoto.setOnClickListener {
+            if (!identityReadyForSend()) return@setOnClickListener
             val targetId = selectedContactId()
             Log.d(TAG, "XLINK_PHOTO btnAttachPhoto tapped targetId='$targetId' localId='$localId' bound=$localIdBound")
             if (targetId.isBlank()) {
@@ -1102,7 +1312,7 @@ class MainActivity : AppCompatActivity() {
         }
         binding.btnBannerAddContact.setOnClickListener { showAddContactFromBannerDialog(remoteId) }
         binding.btnAddContact.setOnClickListener { saveCurrentContact(openAfterSave = true) }
-        binding.btnExportBackup.setOnClickListener { exportBackupWithPhotoKey() }
+        binding.btnExportBackup.setOnClickListener { exportBackupWithCurrentAccountKey() }
         binding.btnImportBackup.setOnClickListener {
             restoreFileLauncher.launch(arrayOf("application/octet-stream", "*/*"))
         }
@@ -1278,14 +1488,14 @@ class MainActivity : AppCompatActivity() {
                 val v1SecretB64 = prefs.getString(KEY_PHOTO_ACCOUNT_SECRET, null)
                     ?: return@launch failLogin("Missing legacy secret")
                 val v1Secret = b64decode(v1SecretB64)
-                val master = pbkdf2(password.toByteArray(Charsets.UTF_8), v1Secret, V2_PBKDF2_ITERS, 32)
+                val master = identityKeyDeriver.pbkdf2(password.toByteArray(Charsets.UTF_8), v1Secret, V2_PBKDF2_ITERS, 32)
                 val crypto = sha256("crypto-v2:".toByteArray(Charsets.UTF_8) + master)
                 // Keep existing localId; only crypto material changes.
                 val existingId = prefs.getString(KEY_LOCAL_ID, null) ?: return@launch failLogin("Missing local id")
                 existingId to crypto
             } else {
                 val photoBytes = chosenPhotoBytes ?: return@launch failLogin("Pick a photo first")
-                val master = pbkdf2(password.toByteArray(Charsets.UTF_8), photoBytes, V2_PBKDF2_ITERS, 32)
+                val master = identityKeyDeriver.pbkdf2(password.toByteArray(Charsets.UTF_8), photoBytes, V2_PBKDF2_ITERS, 32)
                 val localBytes = sha256("localid-v2:".toByteArray(Charsets.UTF_8) + master)
                 val id = localBytes.take(4).joinToString("") { "%02X".format(it) }
                 val crypto = sha256("crypto-v2:".toByteArray(Charsets.UTF_8) + master)
@@ -1312,23 +1522,6 @@ class MainActivity : AppCompatActivity() {
             binding.photoAuthStatus.text = msg
             binding.btnLoginWithPassword.isEnabled = true
         }
-    }
-
-    /** PBKDF2-HMAC-SHA256. password = key material, salt = personalization. */
-    private fun pbkdf2(password: ByteArray, salt: ByteArray, iters: Int, length: Int): ByteArray {
-        val spec = javax.crypto.spec.PBEKeySpec(
-            password.map { it.toInt().toChar() }.toCharArray(),
-            salt, iters, length * 8
-        )
-        val factory = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        return factory.generateSecret(spec).encoded
-    }
-
-    private fun savePhotoAccount(id: String, secret: ByteArray) {
-        prefs.edit()
-            .putString(KEY_LOCAL_ID, id)
-            .putString(KEY_PHOTO_ACCOUNT_SECRET, b64(secret))
-            .apply()
     }
 
     private fun photoAuthMaterial(uri: Uri): PhotoAuthMaterial {
@@ -1406,32 +1599,6 @@ class MainActivity : AppCompatActivity() {
         return sb.toString()
     }
 
-    /** 8-char uppercase hex ID, derived deterministically from photo secret. */
-    private fun deriveLocalId(photoSecret: ByteArray): String =
-        sha256("xlink-id-v1:".toByteArray(Charsets.UTF_8) + photoSecret)
-            .take(4)
-            .joinToString("") { "%02X".format(it) }
-
-    /**
-     * Derives an EC P-256 keypair deterministically from photo secret.
-     * Same photo → same keypair, on any device, with no server involvement.
-     * 64 bytes of deterministic material cover any provider's internal retry loop.
-     */
-    private fun deriveEcKeyPair(photoSecret: ByteArray): KeyPair {
-        val seed = sha256("xlink-ec-key-v1:".toByteArray(Charsets.UTF_8) + photoSecret)
-        val material = seed + sha256(seed) // 64 bytes
-        var pos = 0
-        val det = object : SecureRandom() {
-            override fun nextBytes(out: ByteArray) {
-                for (i in out.indices) { out[i] = material.getOrElse(pos++) { 0 } }
-            }
-            override fun generateSeed(n: Int): ByteArray = ByteArray(n)
-        }
-        val kpg = KeyPairGenerator.getInstance("EC")
-        kpg.initialize(ECGenParameterSpec("secp256r1"), det)
-        return kpg.generateKeyPair()
-    }
-
     private fun sha256(bytes: ByteArray): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(bytes)
 
@@ -1440,42 +1607,49 @@ class MainActivity : AppCompatActivity() {
 
 
     private fun publishPublicMessageKey() {
+        val lease = captureIdentityLease() ?: return
         val firestore = db ?: return
-        val kp = myEcKeyPair ?: return
+        val kp = identityPublicKeyPair ?: return showIdentityUnavailable()
         val publicKeyB64 = b64(kp.public.encoded)
         val userData = mutableMapOf<String, Any>(
             "id" to localId,
             "messagePublicKey" to publicKeyB64,
             "keyAlgorithm" to EC_KEY_ALGORITHM,
-            "updatedAt" to System.currentTimeMillis()
+            "updatedAt" to com.google.firebase.firestore.FieldValue.serverTimestamp()
         )
-        prefs.getString(KEY_FCM_TOKEN, null)?.takeIf { it.isNotBlank() }?.let {
-            userData["fcmToken"] = it
-            userData["fcmUpdatedAt"] = System.currentTimeMillis()
-        }
-        firestore.collection("users").document(localId).set(userData, SetOptions.merge())
+        if (!identityLeaseIsValid(lease)) return
+        // Full replacement scrubs legacy fcmToken/fcmUpdatedAt fields from this public doc.
+        firestore.collection("users").document(localId).set(userData)
             .addOnFailureListener { error ->
+                if (!identityLeaseIsValid(lease)) return@addOnFailureListener
                 updateDebugStatus("key publish failed: ${error.message}")
             }
     }
 
 
     private fun syncFcmRegistrationToken() {
+        val lease = captureIdentityLease() ?: return
         FirebaseMessaging.getInstance().token
             .addOnSuccessListener { token ->
+                if (!identityLeaseIsValid(lease)) return@addOnSuccessListener
                 prefs.edit().putString(KEY_FCM_TOKEN, token).apply()
-                db?.collection("users")?.document(localId)?.set(
+                if (!identityLeaseIsValid(lease)) return@addOnSuccessListener
+                val uid = authUid ?: return@addOnSuccessListener
+                db?.collection("notificationTokens")?.document(localId)
+                    ?.collection("devices")?.document(uid)?.set(
                     mapOf(
-                        "id" to localId,
-                        "fcmToken" to token,
-                        "fcmUpdatedAt" to System.currentTimeMillis()
+                        "token" to token,
+                        "platform" to "android",
+                        "updatedAt" to com.google.firebase.firestore.FieldValue.serverTimestamp()
                     ),
                     SetOptions.merge()
                 )?.addOnFailureListener { error ->
+                    if (!identityLeaseIsValid(lease)) return@addOnFailureListener
                     updateDebugStatus("fcm token save failed: ${error.message}")
                 }
             }
             .addOnFailureListener { error ->
+                if (!identityLeaseIsValid(lease)) return@addOnFailureListener
                 updateDebugStatus("fcm token failed: ${error.message}")
             }
     }
@@ -1646,24 +1820,21 @@ class MainActivity : AppCompatActivity() {
         val dp = resources.displayMetrics.density
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadius = 14 * dp
-                setColor(0xFF1A5276.toInt())
-            }
+            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_add_contact_card)
             val padH = (16 * dp).toInt()
             val padV = (14 * dp).toInt()
             setPadding(padH, padV, padH, padV)
             isClickable = true
             isFocusable = true
             addView(TextView(this@MainActivity).apply {
-                text = "+ Add new contact"
+                text = getString(R.string.add_new_contact)
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
-                textSize = 14f
+                textSize = 16f
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
             })
             addView(TextView(this@MainActivity).apply {
                 text = id
-                setTextColor(0xFFAACCEE.toInt())
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent))
                 textSize = 13f
                 typeface = android.graphics.Typeface.MONOSPACE
                 setPadding(0, (2 * dp).toInt(), 0, 0)
@@ -1702,11 +1873,28 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (contacts.isEmpty()) {
-            val empty = TextView(this).apply {
-                text = "No contacts yet"
-                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
-                textSize = 15f
-                setPadding(0, 18, 0, 18)
+            // An unknown ID already has its own action above the results.
+            if (binding.contactsList.childCount > 0) return
+            val dp = resources.displayMetrics.density
+            val empty = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding((24 * dp).toInt(), (64 * dp).toInt(), (24 * dp).toInt(), (24 * dp).toInt())
+                addView(TextView(this@MainActivity).apply {
+                    text = getString(if (query.isEmpty()) R.string.chat_list_empty_title else R.string.chat_list_no_results)
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+                    textSize = 20f
+                    gravity = Gravity.CENTER
+                    typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = getString(if (query.isEmpty()) R.string.chat_list_empty_hint else R.string.chat_list_no_results_hint)
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+                    textSize = 14f
+                    gravity = Gravity.CENTER
+                    setLineSpacing(3 * dp, 1f)
+                    setPadding(0, (12 * dp).toInt(), 0, 0)
+                })
             }
             binding.contactsList.addView(empty)
             return
@@ -1742,24 +1930,27 @@ class MainActivity : AppCompatActivity() {
                 getMessageStatus(msgId) ?: MsgStatus.SENT
             }
 
-            // Name row: name + blue dot. Prefix group cards with 👥.
-            val displayName = if (isGroup(id)) "👥 ${groupName(id)}" else contactName(id)
+            val group = isGroup(id)
+            val displayName = if (group) groupName(id) else contactName(id)
             val nameView = android.widget.TextView(this).apply {
                 text = displayName
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
                 textSize = 16f
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+                setSingleLine(true)
+                ellipsize = android.text.TextUtils.TruncateAt.END
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
 
             val dotView = android.view.View(this).apply {
-                val size = (9 * dp).toInt()
+                val size = (8 * dp).toInt()
                 layoutParams = LinearLayout.LayoutParams(size, size).apply {
                     gravity = android.view.Gravity.CENTER_VERTICAL
                     marginStart = (8 * dp).toInt()
                 }
                 background = android.graphics.drawable.GradientDrawable().apply {
                     shape = android.graphics.drawable.GradientDrawable.OVAL
-                    setColor(0xFF2196F3.toInt())
+                    setColor(ContextCompat.getColor(this@MainActivity, R.color.accent))
                 }
                 visibility = if (hasUnread) View.VISIBLE else View.GONE
             }
@@ -1779,12 +1970,12 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = (2 * dp).toInt() }
+                ).apply { topMargin = (4 * dp).toInt() }
                 visibility = if (lastMsg.isNotEmpty()) View.VISIBLE else View.GONE
 
                 if (lastOutgoingStatus != null) {
-                    val gray = 0xFF888888.toInt()
-                    val blue = 0xFF4FC3F7.toInt()
+                    val gray = ContextCompat.getColor(this@MainActivity, R.color.text_metadata)
+                    val blue = ContextCompat.getColor(this@MainActivity, R.color.accent)
                     val (mark, color) = when (lastOutgoingStatus) {
                         MsgStatus.SENT      -> "✓"  to gray
                         MsgStatus.DELIVERED -> "✓✓" to gray
@@ -1805,9 +1996,10 @@ class MainActivity : AppCompatActivity() {
                 }
                 addView(android.widget.TextView(this@MainActivity).apply {
                     text = lastMsg
-                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
-                    textSize = 13f
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+                    textSize = 14f
                     setSingleLine(true)
+                    ellipsize = android.text.TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(
                         0,
                         LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1816,30 +2008,35 @@ class MainActivity : AppCompatActivity() {
                 })
             }
 
-            // Card
-            val card = LinearLayout(this).apply {
+            val avatar = TextView(this).apply {
+                text = if (group) "#" else displayName.firstOrNull { it.isLetterOrDigit() }
+                    ?.uppercaseChar()?.toString() ?: "•"
+                gravity = Gravity.CENTER
+                textSize = 18f
+                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent))
+                background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_contact_avatar)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+
+            val details = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = android.graphics.drawable.GradientDrawable().apply {
-                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                    cornerRadius = 14 * dp
-                    setColor(0xFF1E1E1E.toInt())
-                }
-                val padH = (16 * dp).toInt()
-                val padV = (14 * dp).toInt()
-                setPadding(padH, padV, padH, padV)
-                isClickable = true
-                isFocusable = true
-                foreground = ContextCompat.getDrawable(
-                    this@MainActivity,
-                    android.R.attr.selectableItemBackground.let { attr ->
-                        val ta = obtainStyledAttributes(intArrayOf(attr))
-                        val res = ta.getResourceId(0, 0)
-                        ta.recycle()
-                        res
-                    }
-                )
                 addView(topRow)
                 addView(previewRow)
+            }
+
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = (84 * dp).toInt()
+                background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_contact_row)
+                setPadding(0, (18 * dp).toInt(), 0, (18 * dp).toInt())
+                isClickable = true
+                isFocusable = true
+                addView(avatar, LinearLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt()).apply {
+                    marginEnd = (14 * dp).toInt()
+                })
+                addView(details, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 setOnClickListener { openChat(id) }
                 setOnLongClickListener { showContactContextMenu(id); true }
             }
@@ -1847,7 +2044,7 @@ class MainActivity : AppCompatActivity() {
             binding.contactsList.addView(card, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = (8 * dp).toInt() })
+            ))
         }
     }
 
@@ -1946,8 +2143,22 @@ class MainActivity : AppCompatActivity() {
         binding.callControls.visibility = View.GONE
     }
 
+    private fun ensureCallForeground(owner: IdentityOperationOwner): Boolean {
+        if (!ownerIsValid(owner, callOwnerId())) return false
+        if (foregroundCallOwner == owner) return true
+        if (!hasRecordAudioPermission() || !CallForegroundService.start(this, contactName(remoteId), owner)) {
+            audioFailed(IllegalStateException("Foreground audio service unavailable"))
+            return false
+        }
+        foregroundCallOwner = owner
+        return true
+    }
+
     private fun showActiveCallScreen() {
         if (remoteId.isBlank()) return
+        val lease = captureIdentityLease() ?: return
+        val owner = IdentityOperationOwner(lease, callOwnerId() ?: return)
+        if (!ensureCallForeground(owner)) return
         binding.contactListScreen.visibility = View.GONE
         binding.addContactScreen.visibility = View.GONE
         binding.chatScreen.visibility = View.GONE
@@ -1958,14 +2169,6 @@ class MainActivity : AppCompatActivity() {
         binding.activeCallStatus.text = if (recording) "Connected" else "Connecting"
         if (callStartedAtMs == 0L) binding.callTimer.text = "00:00"
         updateActiveCallButtons()
-        // Foreground service keeps the call alive when app is backgrounded / screen locked.
-        // Android 14: starting a type=microphone FGS without RECORD_AUDIO permission
-        // throws SecurityException. Skip if we don't hold it.
-        if (hasRecordAudioPermission()) {
-            CallForegroundService.start(this, contactName(remoteId))
-        } else {
-            Log.w(TAG, "Skipping CallForegroundService.start — RECORD_AUDIO not granted")
-        }
     }
 
     private fun showOutgoingCallScreen(secondsLeft: Int = CALL_SETUP_TIMEOUT_SECONDS) {
@@ -2199,6 +2402,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun call() = ioScope.launch {
+        if (!identityReadyForSend()) return@launch
+        val lease = captureIdentityLease() ?: return@launch
         if (!hasRecordAudioPermission()) {
             pendingMicAction = PendingMicAction.OUTGOING_CALL
             runOnUiThread {
@@ -2218,53 +2423,74 @@ class MainActivity : AppCompatActivity() {
             return@launch
         }
 
-        remoteId = targetId
         val sessionId = "$localId-${System.currentTimeMillis()}"
         val callId = newCallId(sessionId)
-        withContext(Dispatchers.Main) { resetPeerConnection(createLocalChannels = true) }
-        currentCallId = callId
-        currentSessionId = sessionId
+        val owner = IdentityOperationOwner(lease, callOwnerId(callId, sessionId)!!)
+        pendingCallSetupOwnerId = owner.operationId
+        val turnResult = turnCredentialProvider.acquire(owner.lease.generation)
+        if (!owner.isValid(identityNetworkLifecycle, pendingCallSetupOwnerId)) return@launch
+        val setupOk = withContext(Dispatchers.Main) {
+            if (!owner.isValid(identityNetworkLifecycle, pendingCallSetupOwnerId)) return@withContext false
+            remoteId = targetId
+            val initialized = resetPeerConnection(
+                createLocalChannels = true,
+                owner = owner,
+                turnResult = turnResult,
+                operationCallId = callId,
+                operationSessionId = sessionId
+            )
+            showRelayOutcomeIfUnavailable(turnResult)
+            initialized
+        }
+        if (!setupOk) return@launch
+        if (!ownerIsValid(owner, callOwnerId())) return@launch
         runOnUiThread { showOutgoingCallScreen() }
         startCallSetupTimeout(callId, sessionId)
-        listenCallEnd()
+        listenCallEnd(owner)
         listenCandidates()
         peerConnection.createOffer(object : SdpObserverAdapter() {
             override fun onCreateSuccess(desc: SessionDescription?) {
+                if (!ownerIsValid(owner, callOwnerId())) return
                 if (desc == null) return
                 peerConnection.setLocalDescription(object : SdpObserverAdapter() {
                     override fun onSetSuccess() {
+                        if (!ownerIsValid(owner, callOwnerId())) return
                         firestore.collection("calls").document(callId).set(
-                            mapOf(
-                                "sessionId" to sessionId,
-                                "callerId" to localId,
-                                "calleeId" to remoteId,
-                                "offer" to desc.description,
-                                "mode" to currentVoiceMode.label,
-                                "state" to "ringing",
-                                "createdAt" to System.currentTimeMillis()
+                            SignalingDocuments.callOffer(
+                                sessionId = sessionId,
+                                callerId = localId,
+                                calleeId = targetId,
+                                offer = desc.description,
+                                mode = currentVoiceMode.label,
+                                createdAt = com.google.firebase.firestore.FieldValue.serverTimestamp()
                             )
                         ).addOnSuccessListener {
+                            if (!ownerIsValid(owner, callOwnerId())) return@addOnSuccessListener
                             updateDebugStatus("offer saved")
                         }.addOnFailureListener { error ->
+                            if (!ownerIsValid(owner, callOwnerId())) return@addOnFailureListener
                             updateDebugStatus("offer write failed: ${error.message}")
                         }
-                        updateDebugStatus("calling ${contactName(remoteId)}")
-                        listenAnswer()
+                        updateDebugStatus("calling ${contactName(targetId)}")
+                        listenAnswer(owner)
                     }
 
                     override fun onSetFailure(error: String?) {
+                        if (!ownerIsValid(owner, callOwnerId())) return
                         updateDebugStatus("offer failed: $error")
                     }
                 }, desc)
             }
 
             override fun onCreateFailure(error: String?) {
+                if (!ownerIsValid(owner, callOwnerId())) return
                 updateDebugStatus("create offer failed: $error")
             }
         }, MediaConstraints())
     }
 
     private fun accept() = ioScope.launch {
+        val lease = captureIdentityLease() ?: return@launch
         if (!hasRecordAudioPermission()) {
             pendingMicAction = PendingMicAction.ACCEPT_INCOMING
             runOnUiThread {
@@ -2281,6 +2507,7 @@ class MainActivity : AppCompatActivity() {
         val selectedId = selectedContactId()
         val query = firestore.collection("calls").whereEqualTo("calleeId", localId)
         val listener = query.addSnapshotListener { snap, error ->
+            if (!identityLeaseIsValid(lease)) return@addSnapshotListener
             if (error != null) {
                 updateDebugStatus("offer listen failed: ${error.message}")
                 return@addSnapshotListener
@@ -2298,12 +2525,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun listenIncomingCalls() {
+        val lease = captureIdentityLease() ?: return
         val firestore = db ?: return
         incomingListener?.remove()
         incomingListener = firestore.collection("calls")
             .whereEqualTo("calleeId", localId)
             .whereEqualTo("state", "ringing")
             .addSnapshotListener { snap, error ->
+                if (!identityLeaseIsValid(lease)) return@addSnapshotListener
                 if (error != null) {
                     updateDebugStatus("incoming listen failed: ${error.message}")
                     return@addSnapshotListener
@@ -2324,6 +2553,7 @@ class MainActivity : AppCompatActivity() {
                         val callerId = pendingIncomingCall?.callerId
                         pendingIncomingCall = null
                         runOnUiThread {
+                            if (!identityLeaseIsValid(lease)) return@runOnUiThread
                             cancelIncomingCallNotification()
                             if (!callerId.isNullOrBlank()) remoteId = callerId
                             binding.addContactScreen.visibility = View.GONE
@@ -2348,7 +2578,9 @@ class MainActivity : AppCompatActivity() {
                     mode = VoiceMode.fromLabel(document.getString("mode"))
                 )
                 pendingIncomingCall = incoming
-                runOnUiThread { showIncomingCall(incoming) }
+                runOnUiThread {
+                    if (identityLeaseIsValid(lease)) showIncomingCall(incoming)
+                }
             }
     }
 
@@ -2400,10 +2632,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun acceptIncoming(incoming: IncomingCall) {
+        if (!identityReadyForSend()) return
+        val lease = captureIdentityLease() ?: return
+        val owner = IdentityOperationOwner(lease, callOwnerId(incoming.callId, incoming.sessionId)!!)
         val firestore = firestoreOrWarn() ?: return
         if (offerProcessed) return
-        cancelIncomingCallNotification()
         offerProcessed = true
+        pendingCallSetupOwnerId = owner.operationId
+        ioScope.launch {
+            val turnResult = turnCredentialProvider.acquire(owner.lease.generation)
+            if (!owner.isValid(identityNetworkLifecycle, pendingCallSetupOwnerId)) return@launch
+            withContext(Dispatchers.Main) {
+                if (!owner.isValid(identityNetworkLifecycle, pendingCallSetupOwnerId)) return@withContext
+                acceptIncomingWithIce(incoming, owner, firestore, turnResult)
+            }
+        }
+    }
+
+    private fun acceptIncomingWithIce(
+        incoming: IncomingCall,
+        owner: IdentityOperationOwner,
+        firestore: FirebaseFirestore,
+        turnResult: TurnCredentialResult
+    ) {
+        cancelIncomingCallNotification()
         dismissedIncomingSessions += incoming.sessionId
         removeListeners()
         remoteId = incoming.callerId
@@ -2412,12 +2664,31 @@ class MainActivity : AppCompatActivity() {
             currentVoiceMode = incoming.mode
             incoming.mode.codec2Mode?.let { codec2 = Codec2Bridge(it) }
         }
-        resetPeerConnection(createLocalChannels = false)
-        currentCallId = incoming.callId
-        currentSessionId = incoming.sessionId
-        listenCallEnd()
+        val initialized = resetPeerConnection(
+            createLocalChannels = false,
+            owner = owner,
+            turnResult = turnResult,
+            operationCallId = incoming.callId,
+            operationSessionId = incoming.sessionId
+        )
+        if (!initialized) {
+            offerProcessed = false
+            if (identityLeaseIsValid(owner.lease)) {
+                firestore.collection("calls").document(incoming.callId).update(mapOf(
+                    "state" to "ended",
+                    "endedBy" to localId,
+                    "endedSessionId" to incoming.sessionId,
+                    "endedAt" to com.google.firebase.firestore.FieldValue.serverTimestamp()
+                )).addOnFailureListener { Log.w(TAG, "Could not signal failed accepted call", it) }
+            }
+            return
+        }
+        offerProcessed = true
+        showRelayOutcomeIfUnavailable(turnResult)
+        listenCallEnd(owner)
         listenCandidates()
         runOnUiThread {
+            if (!ownerIsValid(owner, callOwnerId())) return@runOnUiThread
             updateModeSelectionFromRemote(incoming.mode)
             rememberContact(incoming.callerId)
             binding.activeCallStatus.text = "Connecting"
@@ -2427,20 +2698,23 @@ class MainActivity : AppCompatActivity() {
         val remoteOffer = SessionDescription(SessionDescription.Type.OFFER, incoming.offer)
         peerConnection.setRemoteDescription(object : SdpObserverAdapter() {
             override fun onSetSuccess() {
+                if (!ownerIsValid(owner, callOwnerId())) return
                 peerConnection.createAnswer(object : SdpObserverAdapter() {
                     override fun onCreateSuccess(desc: SessionDescription?) {
+                        if (!ownerIsValid(owner, callOwnerId())) return
                         if (desc == null) return
                         peerConnection.setLocalDescription(object : SdpObserverAdapter() {
                             override fun onSetSuccess() {
+                                if (!ownerIsValid(owner, callOwnerId())) return
                                 firestore.collection("calls").document(incoming.callId).update(
-                                    mapOf(
-                                        "answerSessionId" to incoming.sessionId,
-                                        "answer" to desc.description,
-                                        "answerMode" to currentVoiceMode.label,
-                                        "state" to "answered",
-                                        "answeredAt" to System.currentTimeMillis()
+                                    SignalingDocuments.callAnswer(
+                                        sessionId = incoming.sessionId,
+                                        answer = desc.description,
+                                        mode = currentVoiceMode.label,
+                                        answeredAt = com.google.firebase.firestore.FieldValue.serverTimestamp()
                                     )
                                 ).addOnFailureListener { error ->
+                                    if (!ownerIsValid(owner, callOwnerId())) return@addOnFailureListener
                                     updateDebugStatus("answer write failed: ${error.message}")
                                 }
                                 startCallSetupTimeout(incoming.callId, incoming.sessionId)
@@ -2448,18 +2722,21 @@ class MainActivity : AppCompatActivity() {
                             }
 
                             override fun onSetFailure(error: String?) {
+                                if (!ownerIsValid(owner, callOwnerId())) return
                                 updateDebugStatus("answer set failed: $error")
                             }
                         }, desc)
                     }
 
                     override fun onCreateFailure(error: String?) {
+                        if (!ownerIsValid(owner, callOwnerId())) return
                         updateDebugStatus("create answer failed: $error")
                     }
                 }, MediaConstraints())
             }
 
             override fun onSetFailure(error: String?) {
+                if (!ownerIsValid(owner, callOwnerId())) return
                 offerProcessed = false
                 updateDebugStatus("offer rejected: $error")
             }
@@ -2496,11 +2773,15 @@ class MainActivity : AppCompatActivity() {
         // Don't touch the banner here — updateAddContactBanner checks for a name, not just ID membership
     }
 
-    private fun listenAnswer() {
+    private fun listenAnswer(owner: IdentityOperationOwner? = null) {
+        val lease = owner?.lease ?: captureIdentityLease() ?: return
         val firestore = firestoreOrWarn() ?: return
         val callId = currentCallId ?: return
+        val sessionId = currentSessionId ?: return
+        val callbackOwner = owner ?: IdentityOperationOwner(lease, callOwnerId(callId, sessionId)!!)
         val listener = firestore.collection("calls").document(callId)
             .addSnapshotListener { snap, error ->
+                if (!ownerIsValid(callbackOwner, callOwnerId())) return@addSnapshotListener
                 if (error != null) {
                     updateDebugStatus("answer listen failed: ${error.message}")
                     return@addSnapshotListener
@@ -2509,11 +2790,13 @@ class MainActivity : AppCompatActivity() {
                 if (state == "declined") {
                     val declinedSessionId = snap.getString("declinedSessionId")
                     if (declinedSessionId != null && declinedSessionId != currentSessionId) return@addSnapshotListener
-                    runOnUiThread { finishCallAndReturn("Declined by ${contactName(remoteId)}") }
+                    runOnUiThread {
+                        if (ownerIsValid(callbackOwner, callOwnerId())) finishCallAndReturn("Declined by ${contactName(remoteId)}")
+                    }
                     return@addSnapshotListener
                 }
                 if (state == "ended" && snap.getString("endedBy") != localId) {
-                    runOnUiThread { endRemoteCall() }
+                    runOnUiThread { if (ownerIsValid(callbackOwner, callOwnerId())) endRemoteCall() }
                     return@addSnapshotListener
                 }
                 val ans = snap.getString("answer") ?: return@addSnapshotListener
@@ -2523,12 +2806,15 @@ class MainActivity : AppCompatActivity() {
                 answerProcessed = true
                 peerConnection.setRemoteDescription(object : SdpObserverAdapter() {
                     override fun onSetSuccess() {
+                        if (!ownerIsValid(callbackOwner, callOwnerId())) return
                         updateDebugStatus("remote answer set")
-                        runOnUiThread { showActiveCallScreen() }
+                        runOnUiThread { if (ownerIsValid(callbackOwner, callOwnerId())) showActiveCallScreen() }
+                        if (!ownerIsValid(callbackOwner, callOwnerId())) return
                         startAudio()
                     }
 
                     override fun onSetFailure(error: String?) {
+                        if (!ownerIsValid(callbackOwner, callOwnerId())) return
                         answerProcessed = false
                         updateDebugStatus("answer rejected: $error")
                     }
@@ -2537,12 +2823,15 @@ class MainActivity : AppCompatActivity() {
         addListener(listener)
     }
 
-    private fun listenCallEnd() {
+    private fun listenCallEnd(owner: IdentityOperationOwner? = null) {
+        val lease = owner?.lease ?: captureIdentityLease() ?: return
         val firestore = firestoreOrWarn() ?: return
         val callId = currentCallId ?: return
-        val sessionId = currentSessionId
+        val sessionId = currentSessionId ?: return
+        val callbackOwner = owner ?: IdentityOperationOwner(lease, callOwnerId(callId, sessionId)!!)
         val listener = firestore.collection("calls").document(callId)
             .addSnapshotListener { snap, error ->
+                if (!ownerIsValid(callbackOwner, callOwnerId())) return@addSnapshotListener
                 if (error != null) {
                     updateDebugStatus("call end listen failed: ${error.message}")
                     return@addSnapshotListener
@@ -2555,6 +2844,7 @@ class MainActivity : AppCompatActivity() {
                 val declinedSessionId = snap.getString("declinedSessionId")
                 if (declinedSessionId != null && sessionId != null && declinedSessionId != sessionId) return@addSnapshotListener
                 runOnUiThread {
+                    if (!ownerIsValid(callbackOwner, callOwnerId())) return@runOnUiThread
                     if (state == "declined") {
                         finishCallAndReturn("Call declined")
                     } else {
@@ -2585,16 +2875,23 @@ class MainActivity : AppCompatActivity() {
         updateDebugStatus(message.lowercase(Locale.US))
     }
 
-    private fun setupVoiceReceiver(dc: DataChannel) {
+    private fun setupVoiceReceiver(dc: DataChannel, owner: IdentityOperationOwner?) {
+        val packets = voiceSession
+        val expectedPayloadBytes = currentVoiceMode.expectedPayloadBytes()
         dc.registerObserver(object : DataChannel.Observer {
             override fun onMessage(buffer: DataChannel.Buffer) {
+                if (owner == null || !ownerIsValid(owner, callOwnerId())) return
                 val bytes = ByteArray(buffer.data.remaining())
                 buffer.data.get(bytes)
-                receiveVoicePacket(bytes)
+                if (packets.receive(bytes, expectedPayloadBytes) && packets.received % 25 == 0) {
+                    updateDebugStatus("voice recv")
+                }
             }
             override fun onStateChange() {
+                if (owner == null || !ownerIsValid(owner, callOwnerId())) return
                 if (dc.state() == DataChannel.State.OPEN) {
                     runOnUiThread {
+                        if (!ownerIsValid(owner, callOwnerId())) return@runOnUiThread
                         updateDebugStatus("voice=${dc.state()}")
                         startAudio()
                     }
@@ -2606,14 +2903,21 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun setupMessageReceiver(dc: DataChannel) {
+    private fun setupMessageReceiver(
+        dc: DataChannel,
+        lease: IdentityNetworkLease?,
+        owner: IdentityOperationOwner?
+    ) {
         dc.registerObserver(object : DataChannel.Observer {
             override fun onMessage(buffer: DataChannel.Buffer) {
+                if (!identityLeaseIsValid(lease)) return
+                if (owner == null || !ownerIsValid(owner, callOwnerId())) return
                 val bytes = ByteArray(buffer.data.remaining())
                 buffer.data.get(bytes)
-                handleMessagePacket(bytes.toString(Charsets.UTF_8))
+                handleMessagePacket(bytes.toString(Charsets.UTF_8), lease)
             }
             override fun onStateChange() {
+                if (owner == null || !ownerIsValid(owner, callOwnerId())) return
                 updateDebugStatus("msg=${dc.state()}")
             }
             override fun onBufferedAmountChange(p0: Long) {}
@@ -2623,6 +2927,8 @@ class MainActivity : AppCompatActivity() {
     private fun sendMessage() {
         val text = binding.messageInput.text.toString().trim()
         if (text.isEmpty()) return
+        if (!identityReadyForSend()) return
+        val lease = captureIdentityLease() ?: return
 
         val targetId = selectedContactId()
         if (targetId.isBlank()) {
@@ -2648,6 +2954,7 @@ class MainActivity : AppCompatActivity() {
 
         firestore.collection("users").document(targetId).get()
             .addOnSuccessListener { userDoc ->
+                if (!identityLeaseIsValid(lease)) return@addOnSuccessListener
                 val publicKeyB64 = userDoc.getString("messagePublicKey")
                 if (publicKeyB64.isNullOrBlank()) {
                     runOnUiThread {
@@ -2672,17 +2979,19 @@ class MainActivity : AppCompatActivity() {
                 val message = mutableMapOf<String, Any>(
                     "from" to localId,
                     "to" to targetId,
+                    "canonicalMessageId" to id,
                     "encryptedKey" to encrypted.encryptedKey,
                     "iv" to encrypted.iv,
                     "cipherText" to encrypted.cipherText,
                     "messageAlgorithm" to AES_MESSAGE_ALGORITHM,
                     "keyAlgorithm" to encrypted.keyAlgorithm,
-                    "createdAt" to System.currentTimeMillis()
+                    "createdAt" to com.google.firebase.firestore.FieldValue.serverTimestamp()
                 )
                 if (replyTo != null) message["replyTo"] = replyTo
 
                 firestore.collection("messages").document(id).set(message)
                     .addOnSuccessListener {
+                        if (!identityLeaseIsValid(lease)) return@addOnSuccessListener
                         markMessageSeen(id)
                         saveMessageStatus(id, MsgStatus.SENT)
                         binding.messageInput.text?.clear()
@@ -2695,6 +3004,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     .addOnFailureListener { error ->
+                        if (!identityLeaseIsValid(lease)) return@addOnFailureListener
                         runOnUiThread {
                             binding.btnSend.isEnabled = true
                             binding.status.text = "Send failed: ${error.message}"
@@ -2702,6 +3012,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
             }.addOnFailureListener { error ->
+                if (!identityLeaseIsValid(lease)) return@addOnFailureListener
                 runOnUiThread {
                     binding.btnSend.isEnabled = true
                     binding.status.text = "Key fetch failed: ${error.message}"
@@ -2711,145 +3022,521 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startMessagePolling() {
+        val lease = captureIdentityLease() ?: return
         messageInboxListener?.remove()
         messageInboxListener = db?.collection("messages")
             ?.whereEqualTo("to", localId)
             ?.addSnapshotListener { snapshot, error ->
+                if (!identityLeaseIsValid(lease)) return@addSnapshotListener
                 if (error != null) {
-                    updateDebugStatus("message listener failed: ${error.message}")
+                    updateDebugStatus("message listener failed: ${error.javaClass.simpleName}")
+                    requestCloudMessageSync(lease)
                     return@addSnapshotListener
                 }
                 snapshot?.documentChanges?.forEach { change ->
                     if (change.type != com.google.firebase.firestore.DocumentChange.Type.REMOVED) {
-                        processCloudMessage(change.document)
+                        try {
+                            processCloudMessage(change.document, lease)
+                        } catch (error: Exception) {
+                            traceCloudDelivery("inbox-listener-process-failed", change.document.id)
+                        }
                     }
                 }
             }
 
+        // The listener is the fast path. Reconciliation covers missed callbacks,
+        // late inserts, and legacy timestamps independently of the listener.
+        requestCloudMessageSync(lease)
+
         messagePollJob?.cancel()
         messagePollJob = ioScope.launch {
             var tick = 0
-            pollReceipts()
+            var receiptPoll: Job? = null
             while (isActive) {
-                delay(MESSAGE_POLL_MS)
-                pollReceipts()
+                if (!identityLeaseIsValid(lease)) break
+                requestCloudMessageSync(lease)
+                retryPendingCloudDeliveryReceipts(lease)
+                if (receiptPoll?.isActive != true) receiptPoll = launch { pollReceipts(lease) }
+                retryGroupFanout(lease, this)
                 // Prune stale DELIVERED-only receipts once per hour (720 ticks @ 5s)
-                if (++tick % 720 == 0) pruneOldReceipts()
+                if (++tick % 720 == 0) pruneOldReceipts(lease)
+                delay(MESSAGE_POLL_MS)
+            }
+        }
+    }
+
+    private fun requestCloudMessageSync(lease: IdentityNetworkLease?) {
+        if (!identityLeaseIsValid(lease)) return
+        val firestore = db
+        if (firestore == null) return
+        val recipientId = localId
+        synchronized(cloudMessageSyncLock) {
+            if (cloudMessageSyncJob?.isActive == true) return
+            val progress = cloudInboxProgress
+                ?: InboxReconciliation<DocumentSnapshot>(60_000L, 5 * 60_000L)
+                    .also { cloudInboxProgress = it }
+            val job = ioScope.launch {
+                val now = android.os.SystemClock.elapsedRealtime()
+                val full = progress.fullPageDue(now)
+                val floor = if (full) null else progress.incrementalFloor(now) ?: return@launch
+                try {
+                    var query = firestore.collection("messages").whereEqualTo("to", recipientId)
+                    if (floor != null) {
+                        query = query.whereGreaterThanOrEqualTo("createdAt", Timestamp(java.util.Date(floor)))
+                            .orderBy("createdAt")
+                    }
+                    query = query.orderBy(FieldPath.documentId()).limit(CLOUD_MESSAGE_SYNC_PAGE_SIZE.toLong())
+                    var cursor = if (full) progress.fullCursor else null
+                    var maximum: Long? = null
+                    do {
+                        if (!identityLeaseIsValid(lease)) return@launch
+                        val page = (cursor?.let { query.startAfter(it) } ?: query).get(Source.SERVER).await()
+                        currentCoroutineContext().ensureActive()
+                        if (!identityLeaseIsValid(lease)) return@launch
+                        page.documents.forEach { document ->
+                            val created = (document.get("createdAt") as? Timestamp)?.toDate()?.time
+                            if (created != null && created >= 0) maximum = maxOf(maximum ?: created, created)
+                            try {
+                                processCloudMessage(document, lease)
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (error: Exception) {
+                                traceCloudDelivery("inbox-process-failed", document.id)
+                            }
+                        }
+                        cursor = nextDeliveryPageCursor(page.size(), CLOUD_MESSAGE_SYNC_PAGE_SIZE, page.documents.lastOrNull())
+                        if (full) progress.fullPageSucceeded(cursor, maximum, now)
+                    } while (!full && cursor != null)
+                    if (!full) progress.incrementalSucceeded(maximum)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    if (identityLeaseIsValid(lease)) {
+                        if (!full) progress.incrementalFailed(now)
+                        Log.w(TAG, "cloud inbox ${if (full) "recovery" else "incremental"} query failed: ${error.javaClass.simpleName}")
+                    }
+                }
+            }
+            cloudMessageSyncJob = job
+            job.invokeOnCompletion {
+                synchronized(cloudMessageSyncLock) {
+                    if (cloudMessageSyncJob === job) cloudMessageSyncJob = null
+                }
             }
         }
     }
 
     private fun fetchCloudMessage(messageId: String) {
+        val lease = captureIdentityLease() ?: return
         val firestore = db ?: return
-        firestore.collection("messages").document(messageId).get()
+        traceCloudDelivery("fetch-start", messageId)
+        firestore.collection("messages").document(messageId).get(Source.SERVER)
             .addOnSuccessListener { document ->
+                if (!identityLeaseIsValid(lease)) return@addOnSuccessListener
                 if (document.exists() && document.getString("to") == localId) {
-                    processCloudMessage(document)
+                    traceCloudDelivery("fetch-found", messageId)
+                    processCloudMessage(document, lease)
                 }
             }
-            .addOnFailureListener { error ->
-                updateDebugStatus("message fetch failed: ${error.message}")
+            .addOnFailureListener {
+                if (!identityLeaseIsValid(lease)) return@addOnFailureListener
+                traceCloudDelivery("fetch-failed", messageId)
+                requestCloudMessageSync(lease)
             }
     }
 
-    private fun processCloudMessage(document: DocumentSnapshot) {
-        val id = document.id
-        if (!processingCloudMessages.tryStart(id)) return
-        val senderId = document.getString("from") ?: run {
-            processingCloudMessages.finish(id)
-            return
-        }
-        if (senderId == localId) {
-            processingCloudMessages.finish(id)
-            return
-        }
-
-        // Optional group routing + reply linking.
-        val groupId = document.getString("groupId")?.takeIf { it.isNotBlank() }
-        val replyTo = document.getString("replyTo")?.takeIf { it.isNotBlank() }
-        // Auto-discover groups: if the message refers to a group we don't know
-        // yet, pull /groups/{rawId} from Firestore and add it locally so the
-        // chat shows up in the list with the right name + member count.
-        if (groupId != null && groupId !in savedGroupIds()) discoverGroup(groupId)
-        // The chatId for the local log: group conversations use the groupId so
-        // every member's view of the same group is keyed identically; 1:1
-        // conversations key on the sender's localId as before. The original
-        // msgId of the fan-out is "{baseMsgId}-{recipient}" so strip the
-        // recipient suffix to get the canonical sender-issued id when in group
-        // context — keeps reply lookups and dedup consistent across recipients.
-        val canonicalMsgId = canonicalCloudMessageId(id, localId, groupId)
-        val chatId = groupId ?: senderId
-        val isPersistedLocally = splitLogLines(messageLogFor(chatId).toString())
-            .any { lineMsgId(it) == canonicalMsgId }
-        if (!shouldProcessRetainedMessage(isPersistedLocally)) {
-            processingCloudMessages.finish(id)
-            return
-        }
-
-        val text = decryptCloudMessage(document)?.takeIf { it.isNotBlank() } ?: run {
-            processingCloudMessages.finish(id)
-            return
-        }
-
-        runOnUiThread {
-            try {
-                if (groupId == null) rememberContact(senderId)
-                if (replyTo != null) {
-                    prefs.edit().putString("$KEY_REPLY_PREFIX$canonicalMsgId", replyTo).apply()
+    private fun createIdentityMigrationRuntime(): IdentityMigrationRuntime {
+        val migrationPreferences = object : IdentityMigrationPreferences {
+            override fun getString(key: String): String? = prefs.getString(key, null)
+            override fun edit(): IdentityMigrationPreferencesEditor {
+                val editor = prefs.edit()
+                return object : IdentityMigrationPreferencesEditor {
+                    override fun putString(key: String, value: String) = apply {
+                        editor.putString(key, value)
+                    }
+                    override fun commit(): Boolean = editor.commit()
                 }
-                val persisted = appendMessage(chatId, contactName(senderId), text, canonicalMsgId,
-                    replyToMsgId = replyTo, requireCommit = true)
-                if (!shouldAcknowledgeCloudMessage(persisted)) {
-                    updateDebugStatus("message save failed: $id")
-                    return@runOnUiThread
-                }
-                markMessageSeen(id)
-                db?.collection("receipts")?.document(id)?.set(
-                    mapOf("from" to localId, "to" to senderId,
-                          "delivered" to true, "read" to false,
-                          "createdAt" to System.currentTimeMillis())
-                )?.addOnFailureListener { e ->
-                    Log.w(TAG, "delivery receipt write failed msgId=$id err=${e.message}")
-                }
-                binding.status.text = "Message from ${contactName(senderId)}"
-                if (remoteId == chatId && binding.chatScreen.visibility == View.VISIBLE) {
-                    binding.chatStatus.text = "Message from ${contactName(senderId)}"
-                    sendCloudReadReceipt(id, senderId)
-                } else {
-                    pendingCloudReadReceipts.getOrPut(chatId) { mutableSetOf() }.add(id)
-                }
-            } finally {
-                processingCloudMessages.finish(id)
             }
         }
+        val store = SecureIdentityMigrationStore(migrationPreferences, ::b64, ::b64decode)
+        val gateway = object : IdentityMigrationGateway {
+            override suspend fun discover(localId: String): DiscoveredIdentityBinding {
+                val snapshot = (db ?: error("Firestore unavailable"))
+                    .collection("bindingPublicKeys").document(localId).get().await()
+                if (!snapshot.exists()) return DiscoveredIdentityBinding.Missing
+                val encoded = snapshot.getString("pubkey") ?: return DiscoveredIdentityBinding.Malformed
+                val bytes = runCatching { b64decode(encoded) }.getOrNull()
+                    ?: return DiscoveredIdentityBinding.Malformed
+                return runCatching {
+                    KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(bytes))
+                    DiscoveredIdentityBinding.PublicKey(bytes)
+                }.getOrElse { DiscoveredIdentityBinding.Malformed }
+            }
+
+            override suspend fun bind(request: BindLocalIdRotationRequest): Boolean {
+                val data = hashMapOf<String, Any>(
+                    "localId" to request.localId,
+                    "pubkey" to b64(request.proposedPublicKey),
+                    "signature" to b64(request.signature),
+                    "ts" to request.timestampMillis
+                )
+                request.previousSignature?.let { data["prevSignature"] = b64(it) }
+                val response = com.google.firebase.functions.FirebaseFunctions.getInstance()
+                    .getHttpsCallable("bindLocalId").call(data).await()
+                return (response.data as? Map<*, *>)?.get("ok") == true
+            }
+
+            override suspend fun refreshAndVerifyClaim(localId: String): Boolean {
+                val user = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser ?: return false
+                return user.getIdToken(true).await().claims["localId"] == localId
+            }
+        }
+        return IdentityMigrationRuntime(store, gateway, System::currentTimeMillis)
+    }
+
+    private fun processCloudMessage(
+        document: DocumentSnapshot,
+        lease: IdentityNetworkLease? = captureIdentityLease()
+    ) {
+        if (!identityLeaseIsValid(lease)) return
+        val id = document.id
+        val releaseDocument = processingCloudMessages.acquire(id) ?: return
+        var releaseCanonical: (() -> Unit)? = null
+        var deferred = false
+        try {
+            val senderId = document.getString("from") ?: return
+            if (senderId == localId) return
+
+            // Optional group routing + reply linking.
+            val groupId = document.getString("groupId")?.takeIf { it.isNotBlank() }
+            val groupDocId = document.getString("groupDocId")?.takeIf { it.isNotBlank() }
+            val replyTo = document.getString("replyTo")?.takeIf { it.isNotBlank() }
+            // Auto-discover groups: if the message refers to a group we don't know
+            // yet, pull /groups/{rawId} from Firestore and add it locally so the
+            // chat shows up in the list with the right name + member count.
+            if (groupId != null && groupId !in savedGroupIds()) discoverGroup(groupId)
+            // The chatId for the local log: group conversations use the groupId so
+            // every member's view of the same group is keyed identically; 1:1
+            // conversations key on the sender's localId as before. The original
+            // msgId of the fan-out is "{baseMsgId}-{recipient}" so strip the
+            // recipient suffix to get the canonical sender-issued id when in group
+            // context — keeps reply lookups and dedup consistent across recipients.
+            val canonicalMsgId = document.getString("canonicalMessageId")?.takeIf { it.isNotBlank() }
+                ?: canonicalCloudMessageId(id, localId, groupId)
+            val chatId = groupId ?: senderId
+            releaseCanonical = processingCloudCanonicalMessages.acquire(chatId to canonicalMsgId) ?: return
+            val releaseOwnedCanonical = releaseCanonical
+
+            if (isCloudMessageDeleted(id, canonicalMsgId)) {
+                markMessageSeen(id)
+                return
+            }
+            val isPersistedLocally = hasPersistedChatMessage(chatId, canonicalMsgId)
+            if (!shouldProcessRetainedMessage(isPersistedLocally)) {
+                // A successful local commit is the durable acknowledgement point.
+                // Reconciliation can see the same Firestore document repeatedly;
+                // do not recreate receipt work once this document was fully marked.
+                val readRequested = remoteId == chatId && binding.chatScreen.visibility == View.VISIBLE
+                if (!hasSeenMessage(id)) {
+                    if (enqueueAndSendCloudDeliveryReceipt(
+                        PendingCloudDeliveryReceipt(
+                            id, canonicalMsgId, localId, senderId, chatId, groupId, groupDocId,
+                            readRequested
+                        ),
+                        lease
+                    )) {
+                        markMessageSeen(id)
+                    }
+                }
+                // A cold notification tap can render the local chat before identity
+                // networking is active. Once reconciliation sees an already-persisted
+                // document, retry the READ path even when the delivery marker exists.
+                if (readRequested) sendCloudReadReceipts(chatId)
+                return
+            }
+
+            val text = decryptCloudMessage(document, lease)?.takeIf { it.isNotBlank() } ?: return
+
+            runOnUiThread {
+                try {
+                    if (!identityLeaseIsValid(lease)) return@runOnUiThread
+                    // The user may delete the chat while this retained document is
+                    // waiting on the main thread. Re-check the tombstone immediately
+                    // before the durable append so reconciliation cannot resurrect it.
+                    if (isCloudMessageDeleted(id, canonicalMsgId)) return@runOnUiThread
+                    if (groupId == null) rememberContact(senderId)
+                    val persisted = hasPersistedChatMessage(chatId, canonicalMsgId) ||
+                        appendMessage(chatId, contactName(senderId), text, canonicalMsgId,
+                            replyToMsgId = replyTo, requireCommit = true)
+                    if (!identityLeaseIsValid(lease)) return@runOnUiThread
+                    if (!shouldAcknowledgeCloudMessage(persisted)) {
+                        traceCloudDelivery("commit-failed", id)
+                        return@runOnUiThread
+                    }
+                    traceCloudDelivery("commit-confirmed", id)
+                    val readRequested = remoteId == chatId && binding.chatScreen.visibility == View.VISIBLE
+                    val receiptQueued = enqueueAndSendCloudDeliveryReceipt(
+                        PendingCloudDeliveryReceipt(
+                            id, canonicalMsgId, localId, senderId, chatId, groupId, groupDocId,
+                            readRequested
+                        ),
+                        lease
+                    )
+                    if (receiptQueued) markMessageSeen(id)
+                    binding.status.text = "Message from ${contactName(senderId)}"
+                    if (readRequested) {
+                        binding.chatStatus.text = "Message from ${contactName(senderId)}"
+                    } else {
+                        synchronized(pendingCloudReadReceiptsLock) {
+                            pendingCloudReadReceipts.getOrPut(chatId) { mutableSetOf() }.add(id)
+                        }
+                    }
+                } finally {
+                    releaseOwnedCanonical()
+                    releaseDocument()
+                }
+            }
+            deferred = true
+        } finally {
+            if (!deferred) {
+                releaseCanonical?.invoke()
+                releaseDocument()
+            }
+        }
+    }
+
+    private fun traceCloudDelivery(stage: String, messageId: String) {
+        val digest = sha256(messageId.toByteArray(Charsets.UTF_8))
+        val trace = b64(digest.copyOf(9))
+        Log.d(TAG, "cloud-delivery stage=$stage trace=$trace")
+    }
+
+    private fun enqueueAndSendCloudDeliveryReceipt(
+        receipt: PendingCloudDeliveryReceipt,
+        lease: IdentityNetworkLease?
+    ): Boolean {
+        if (!identityLeaseIsValid(lease)) return false
+        if (!cloudDeliveryReceiptOutbox.enqueue(receipt)) {
+            traceCloudDelivery("receipt-queue-commit-failed", receipt.receiptDocumentId)
+            return false
+        }
+        sendPendingCloudDeliveryReceipt(receipt, lease)
+        return true
+    }
+
+    private fun retryPendingCloudDeliveryReceipts(lease: IdentityNetworkLease?) {
+        if (!identityLeaseIsValid(lease)) return
+        cloudDeliveryReceiptOutbox.pending()
+            .filter { !it.deliveredConfirmed || it.readRequested }
+            .forEach { receipt ->
+                traceCloudDelivery("receipt-retry", receipt.receiptDocumentId)
+                sendPendingCloudDeliveryReceipt(receipt, lease)
+            }
+    }
+
+    private fun sendPendingCloudDeliveryReceipt(
+        receipt: PendingCloudDeliveryReceipt,
+        lease: IdentityNetworkLease?
+    ) {
+        if (!identityLeaseIsValid(lease)) return
+        val firestore = db ?: return
+        val reference = firestore.collection("receipts").document(receipt.receiptDocumentId)
+        val payload = mutableMapOf<String, Any>(
+            "from" to receipt.from,
+            "to" to receipt.to,
+            "canonicalMessageId" to receipt.canonicalMessageId,
+            "delivered" to true,
+            "read" to false,
+            "createdAt" to com.google.firebase.firestore.FieldValue.serverTimestamp()
+        )
+        receipt.groupId?.let { payload["groupId"] = it }
+        receipt.groupDocId?.let { payload["groupDocId"] = it }
+        // A missing receipt cannot be read under the rules because it has no
+        // participant fields yet. Set first; if another attempt already
+        // created it, the rules reject the update and the fallback read
+        // confirms the existing idempotent receipt.
+        reference.set(payload)
+            .addOnSuccessListener {
+                if (identityLeaseIsValid(lease)) {
+                    finishPendingCloudDeliveryReceipt(reference, receipt, false, lease)
+                }
+            }
+            .addOnFailureListener {
+                if (!identityLeaseIsValid(lease)) return@addOnFailureListener
+                traceCloudDelivery("receipt-set-needs-confirmation", receipt.receiptDocumentId)
+                confirmExistingCloudDeliveryReceipt(reference, receipt, lease)
+            }
+    }
+
+    private fun confirmExistingCloudDeliveryReceipt(
+        reference: com.google.firebase.firestore.DocumentReference,
+        receipt: PendingCloudDeliveryReceipt,
+        lease: IdentityNetworkLease?
+    ) {
+        if (!identityLeaseIsValid(lease)) return
+        reference.get()
+            .addOnSuccessListener { existing ->
+                if (!identityLeaseIsValid(lease)) return@addOnSuccessListener
+                val sameReceipt = existing.exists() &&
+                    existing.getString("from") == receipt.from &&
+                    existing.getString("to") == receipt.to &&
+                    (existing.getString("canonicalMessageId") == null ||
+                        existing.getString("canonicalMessageId") == receipt.canonicalMessageId)
+                if (sameReceipt) {
+                    finishPendingCloudDeliveryReceipt(
+                        reference, receipt, existing.getBoolean("read") == true, lease
+                    )
+                } else {
+                    traceCloudDelivery("receipt-identity-mismatch", receipt.receiptDocumentId)
+                }
+            }
+            .addOnFailureListener {
+                if (identityLeaseIsValid(lease)) {
+                    traceCloudDelivery("receipt-confirmation-failed", receipt.receiptDocumentId)
+                }
+            }
+    }
+
+    private fun finishPendingCloudDeliveryReceipt(
+        reference: com.google.firebase.firestore.DocumentReference,
+        receipt: PendingCloudDeliveryReceipt,
+        alreadyRead: Boolean,
+        lease: IdentityNetworkLease?
+    ) {
+        if (!identityLeaseIsValid(lease)) return
+        val current = cloudDeliveryReceiptOutbox.markDelivered(receipt.receiptDocumentId) ?: return
+        if (!current.readRequested) return
+        if (alreadyRead) {
+            cloudDeliveryReceiptOutbox.removeIfMatches(current)
+            return
+        }
+        reference.update("read", true)
+            .addOnSuccessListener {
+                if (identityLeaseIsValid(lease)) {
+                    cloudDeliveryReceiptOutbox.removeIfMatches(current)
+                }
+            }
+            .addOnFailureListener {
+                if (identityLeaseIsValid(lease)) {
+                    traceCloudDelivery("receipt-read-write-failed", receipt.receiptDocumentId)
+                }
+            }
     }
 
     /** Mark a single cloud message as read in Firestore. */
-    private fun sendCloudReadReceipt(msgId: String, contactId: String) {
-        db?.collection("receipts")?.document(msgId)
-            ?.update("read", true)
-            ?.addOnFailureListener { e -> Log.w(TAG, "read receipt update failed: ${e.message}") }
+    private fun sendCloudReadReceipt(
+        msgId: String,
+        contactId: String,
+        onDurablyQueued: () -> Unit = {},
+        lease: IdentityNetworkLease? = captureIdentityLease()
+    ) {
+        if (!identityLeaseIsValid(lease)) return
+        val reference = db?.collection("receipts")?.document(msgId) ?: return
+        reference.get()
+            .addOnSuccessListener { existing ->
+                if (!identityLeaseIsValid(lease) || !existing.exists()) return@addOnSuccessListener
+                val from = existing.getString("from") ?: return@addOnSuccessListener
+                val to = existing.getString("to") ?: return@addOnSuccessListener
+                if (from != localId) return@addOnSuccessListener
+                val groupId = existing.getString("groupId")
+                    ?: contactId.takeIf(::isGroup)
+                val canonicalId = receiptStatusMessageId(
+                    msgId,
+                    existing.getString("canonicalMessageId")
+                        ?: canonicalCloudMessageId(msgId, localId, groupId)
+                )
+                val receipt = PendingCloudDeliveryReceipt(
+                    receiptDocumentId = msgId,
+                    canonicalMessageId = canonicalId,
+                    from = from,
+                    to = to,
+                    chatId = groupId ?: contactId,
+                    groupId = groupId,
+                    groupDocId = existing.getString("groupDocId")
+                        ?: groupId?.removePrefix(GROUP_ID_PREFIX),
+                    readRequested = true,
+                    deliveredConfirmed = true
+                )
+                if (cloudDeliveryReceiptOutbox.enqueue(receipt)) {
+                    onDurablyQueued()
+                    sendPendingCloudDeliveryReceipt(receipt, lease)
+                }
+            }
+            .addOnFailureListener {
+                if (identityLeaseIsValid(lease)) {
+                    traceCloudDelivery("receipt-read-lookup-failed", msgId)
+                }
+            }
     }
 
     /** Send read receipts for all queued cloud messages from [contactId]. */
     private fun sendCloudReadReceipts(contactId: String) {
-        val pending = pendingCloudReadReceipts.remove(contactId) ?: return
-        pending.forEach { msgId -> sendCloudReadReceipt(msgId, contactId) }
+        if (!identityNetworkLifecycle.allowsReceiptWrite()) return
+        val lease = captureIdentityLease() ?: return
+        val volatileIds = synchronized(pendingCloudReadReceiptsLock) {
+            pendingCloudReadReceipts[contactId]?.toSet().orEmpty()
+        }
+        val durableIds = cloudDeliveryReceiptOutbox.pending()
+            .filter { it.chatId == contactId }
+            .mapTo(mutableSetOf()) { it.receiptDocumentId }
+        (durableIds + volatileIds).forEach { msgId ->
+            val requested = cloudDeliveryReceiptOutbox.requestRead(msgId)
+            if (requested != null) {
+                removePendingCloudReadReceipt(contactId, msgId)
+                sendPendingCloudDeliveryReceipt(requested, lease)
+            } else {
+                sendCloudReadReceipt(
+                    msgId,
+                    contactId,
+                    onDurablyQueued = { removePendingCloudReadReceipt(contactId, msgId) },
+                    lease = lease
+                )
+            }
+        }
     }
 
-    private fun pollReceipts() {
+    private fun removePendingCloudReadReceipt(contactId: String, msgId: String) {
+        synchronized(pendingCloudReadReceiptsLock) {
+            val ids = pendingCloudReadReceipts[contactId] ?: return
+            ids.remove(msgId)
+            if (ids.isEmpty()) pendingCloudReadReceipts.remove(contactId)
+        }
+    }
+
+    private suspend fun pollReceipts(lease: IdentityNetworkLease?) {
+        if (!identityLeaseIsValid(lease)) return
         val firestore = db ?: return
-        firestore.collection("receipts")
-            .whereEqualTo("to", localId)
-            .limit(50)
-            .get()
-            .addOnSuccessListener { snap -> snap.documents.forEach { processReceiptDoc(it) } }
-            .addOnFailureListener { e -> Log.w(TAG, "pollReceipts failed: ${e.message}") }
+        val query = firestore.collection("receipts").whereEqualTo("to", localId)
+            .orderBy(FieldPath.documentId()).limit(CLOUD_MESSAGE_SYNC_PAGE_SIZE.toLong())
+        try {
+            var cursor: DocumentSnapshot? = null
+            do {
+                if (!identityLeaseIsValid(lease)) return
+                val page = (cursor?.let { query.startAfter(it) } ?: query).get(Source.SERVER).await()
+                withContext(Dispatchers.Main) {
+                    page.documents.forEach {
+                        try {
+                            processReceiptDoc(it, lease)
+                        } catch (error: Exception) {
+                            traceCloudDelivery("receipt-process-failed", it.id)
+                        }
+                    }
+                }
+                cursor = nextDeliveryPageCursor(page.size(), CLOUD_MESSAGE_SYNC_PAGE_SIZE, page.documents.lastOrNull())
+            } while (cursor != null)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.w(TAG, "receipt query failed: ${error.javaClass.simpleName}")
+        }
     }
 
-    private fun processReceiptDoc(doc: DocumentSnapshot) {
-        val msgId = doc.id
+    private fun processReceiptDoc(doc: DocumentSnapshot, lease: IdentityNetworkLease?, prune: Boolean = false) {
+        if (!identityLeaseIsValid(lease) || doc.metadata.hasPendingWrites()) return
+        val msgId = receiptStatusMessageId(doc.id, doc.getString("canonicalMessageId"))
         val fromId = doc.getString("from") ?: return
+        val groupId = doc.getString("groupId")
+        val receiptChatId = notificationChatId(fromId, groupId)
         val isRead = doc.getBoolean("read") ?: false
         val isDelivered = doc.getBoolean("delivered") ?: false
 
@@ -2858,40 +3545,71 @@ class MainActivity : AppCompatActivity() {
             isDelivered -> MsgStatus.DELIVERED
             else -> return
         }
-        // Only upgrade status, never downgrade
-        if (getMessageStatus(msgId) != MsgStatus.READ) {
-            saveMessageStatus(msgId, newStatus)
-            runOnUiThread { refreshChatDisplay(fromId) }
+        if (!saveMessageStatus(msgId, newStatus, requireCommit = true)) {
+            traceCloudDelivery("receipt-status-commit-failed", doc.id)
+            return
         }
-        // Delete receipt ONLY when READ is confirmed. Deleting on DELIVERED would
-        // prevent the receiver from later .update("read", true) — the update would
-        // hit a deleted doc and READ status would never propagate. Sender prunes
-        // stale DELIVERED-only receipts via a periodic GC pass (see pruneOldReceipts).
-        if (isRead) {
+        if (groupId != null && !confirmGroupFanout(groupId, msgId, doc.id, fromId)) {
+            traceCloudDelivery("receipt-fanout-commit-failed", doc.id)
+            return
+        }
+        refreshChatDisplay(receiptChatId)
+        if (!identityLeaseIsValid(lease) || (!isRead && !prune)) return
+        val deletion = if (isRead) {
             doc.reference.delete()
+        } else {
+            // Keep a READ upgrade that arrived after the prune query. The next poll
+            // will commit that upgrade and delete the receipt.
+            val firestore = db ?: return
+            firestore.runTransaction { transaction ->
+                if (identityLeaseIsValid(lease)) {
+                    val current = transaction.get(doc.reference)
+                    if (current.exists() && current.getBoolean("read") != true &&
+                        current.get("createdAt") == doc.get("createdAt")) {
+                        transaction.delete(doc.reference)
+                    }
+                }
+            }
         }
+        deletion.addOnFailureListener { traceCloudDelivery("receipt-delete-failed", doc.id) }
     }
 
     /**
      * Periodic GC: delete receipts older than 7 days whose READ has not been
-     * confirmed. Prevents the 50-doc poll limit from filling up with stale
-     * DELIVERED-only receipts when the peer never opens the chat.
+     * confirmed, to reclaim server space when the peer never opens the chat.
      */
-    private fun pruneOldReceipts() {
+    private fun pruneOldReceipts(lease: IdentityNetworkLease? = captureIdentityLease()) {
+        if (!identityLeaseIsValid(lease)) return
         val firestore = db ?: return
         val cutoff = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L
-        firestore.collection("receipts")
-            .whereEqualTo("to", localId)
-            .whereLessThan("createdAt", cutoff)
-            .limit(50)
-            .get()
-            .addOnSuccessListener { snap ->
-                snap.documents.forEach { it.reference.delete() }
-            }
-            .addOnFailureListener { e -> Log.w(TAG, "pruneOldReceipts failed: ${e.message}") }
+        val cutoffs: List<Any> = listOf(
+            com.google.firebase.Timestamp(java.util.Date(cutoff)),
+            cutoff // read-only compatibility for pre-Timestamp receipt documents
+        )
+        cutoffs.forEach { typedCutoff ->
+            firestore.collection("receipts")
+                .whereEqualTo("to", localId)
+                .whereLessThan("createdAt", typedCutoff)
+                .limit(50)
+                .get(Source.SERVER)
+                .addOnSuccessListener { snap ->
+                    if (!identityLeaseIsValid(lease)) return@addOnSuccessListener
+                    snap.documents.forEach {
+                        try {
+                            processReceiptDoc(it, lease, prune = true)
+                        } catch (error: Exception) {
+                            traceCloudDelivery("receipt-prune-process-failed", it.id)
+                        }
+                    }
+                }
+                .addOnFailureListener { e ->
+                    Log.w(TAG, "receipt prune query failed: ${e.javaClass.simpleName}")
+                }
+        }
     }
 
-    private fun decryptCloudMessage(document: DocumentSnapshot): String? {
+    private fun decryptCloudMessage(document: DocumentSnapshot, lease: IdentityNetworkLease?): String? {
+        if (!identityLeaseIsValid(lease)) return null
         document.getString("text")?.let { return it }
 
         val encryptedKey = document.getString("encryptedKey") ?: return null
@@ -2901,8 +3619,8 @@ class MainActivity : AppCompatActivity() {
 
         return runCatching {
             decryptMessage(encryptedKey, iv, cipherText, keyAlgorithm)
-        }.getOrElse { error ->
-            updateDebugStatus("decrypt failed: ${error.message}")
+        }.getOrElse {
+            traceCloudDelivery("decrypt-failed", document.id)
             null
         }
     }
@@ -2946,18 +3664,25 @@ class MainActivity : AppCompatActivity() {
         cipherTextB64: String,
         @Suppress("UNUSED_PARAMETER") keyAlgorithm: String
     ): String {
-        val kp = myEcKeyPair ?: error("EC keypair not loaded")
+        check(identityNetworkLifecycle.allowsSensitiveInbound()) { "Identity network is not ready" }
         val kf = KeyFactory.getInstance("EC")
         val ephemPublicKey = kf.generatePublic(X509EncodedKeySpec(b64decode(encryptedKeyB64)))
-
-        val ka = KeyAgreement.getInstance("ECDH")
-        ka.init(kp.private)
-        ka.doPhase(ephemPublicKey, true)
-        val aesKey = SecretKeySpec(sha256(ka.generateSecret()), "AES")
-
-        val cipher = Cipher.getInstance(AES_MESSAGE_ALGORITHM)
-        cipher.init(Cipher.DECRYPT_MODE, aesKey, GCMParameterSpec(AES_GCM_TAG_BITS, b64decode(ivB64)))
-        return String(cipher.doFinal(b64decode(cipherTextB64)), Charsets.UTF_8)
+        val keys = identityDecryptionKeyPairs
+        var lastFailure: Throwable? = null
+        for (kp in keys) {
+            try {
+                val ka = KeyAgreement.getInstance("ECDH")
+                ka.init(kp.private)
+                ka.doPhase(ephemPublicKey, true)
+                val aesKey = SecretKeySpec(sha256(ka.generateSecret()), "AES")
+                val cipher = Cipher.getInstance(AES_MESSAGE_ALGORITHM)
+                cipher.init(Cipher.DECRYPT_MODE, aesKey, GCMParameterSpec(AES_GCM_TAG_BITS, b64decode(ivB64)))
+                return String(cipher.doFinal(b64decode(cipherTextB64)), Charsets.UTF_8)
+            } catch (failure: Throwable) {
+                lastFailure = failure
+            }
+        }
+        throw lastFailure ?: IllegalStateException("EC keypair not loaded")
     }
 
     private fun b64(bytes: ByteArray): String =
@@ -2978,98 +3703,193 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun handleMessagePacket(packet: String) {
-        val parts = packet.split("|", limit = 3)
-        when (parts.firstOrNull()) {
-            "ACK" -> {
-                val id = parts.getOrNull(1) ?: return
-                synchronized(pendingMessages) { pendingMessages.remove(id) }
-                saveMessageStatus(id, MsgStatus.DELIVERED)
-                runOnUiThread { refreshChatDisplay(remoteId) }
-            }
-            "READ" -> {
-                val id = parts.getOrNull(1) ?: return
-                saveMessageStatus(id, MsgStatus.READ)
-                runOnUiThread { refreshChatDisplay(remoteId) }
-            }
-            "TXT" -> {
-                val id = parts.getOrNull(1) ?: return
-                val payload = parts.getOrNull(2) ?: return
-                sendAck(id)
+    private fun hasSeenMessage(id: String): Boolean = synchronized(receivedMessageIds) {
+        id in receivedMessageIds
+    }
 
-                // Replay protection: reject any (ts, seq) ≤ max seen for this peer.
-                // msgId format is "peerId-ts-seq" set by nextMessageId(). Tracks
-                // per-peer monotonic order across sessions; survives restart via
-                // encrypted prefs. Combined with the in-memory receivedMessageIds
-                // Set, this closes the finite-LRU window in #5.
-                if (!acceptByReplayCounter(id)) {
-                    Log.d(TAG, "TXT replay rejected: $id")
-                    return
-                }
+    private fun isCloudMessageDeleted(documentId: String, canonicalMessageId: String): Boolean =
+        synchronized(deletedCloudMessageIdsLock) {
+            val tombstones = readCloudMessageDeletionTombstones(System.currentTimeMillis()).keys
+            cloudMessageDeletionRecorded(documentId, canonicalMessageId, tombstones)
+        }
 
-                val isNew = synchronized(receivedMessageIds) { receivedMessageIds.add(id) }
-                if (!isNew) return
-
-                val text = String(Base64.decode(payload, Base64.NO_WRAP), Charsets.UTF_8)
-                // Skip blank/whitespace-only packets — they render as empty bubbles
-                // and inflate the unread-count badge.
-                if (text.isBlank()) return
-                val chatId = remoteId.takeIf { it.isNotBlank() } ?: "unknown"
-                incomingMsgIds.getOrPut(chatId) { mutableListOf() }.add(id)
-                appendMessage(chatId, contactName(chatId), text)
-                runOnUiThread {
-                    notifyIncomingMessage(chatId, text)
-                    // If user is looking at this chat, send READ immediately
-                    if (binding.chatScreen.visibility == View.VISIBLE && chatId == remoteId) {
-                        sendRead(id)
-                        incomingMsgIds[chatId]?.remove(id)
-                    }
-                }
-            }
+    private fun deleteAfterCloudTombstones(messageIds: Collection<String>, delete: () -> Unit) {
+        if (!deleteWithCloudTombstones(messageIds, ::rememberDeletedCloudMessages, delete)) {
+            Toast.makeText(this, "Could not save deletion. Try again.", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun sendTextPacket(id: String, text: String) {
-        val payload = Base64.encodeToString(text.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        sendMessagePacket("TXT|$id|$payload")
+    private fun rememberDeletedCloudMessages(ids: Collection<String>): Boolean =
+        synchronized(deletedCloudMessageIdsLock) {
+            val now = System.currentTimeMillis()
+            // Retention cleanup may run in dry-run mode. Elapsed time cannot prove absence.
+            val tombstones = readCloudMessageDeletionTombstones(now).toMutableMap()
+            ids.forEach { if (!tombstones.containsKey(it)) tombstones[it] = now }
+            val encoded = JSONObject().apply {
+                tombstones.forEach { (id, timestamp) -> put(id, timestamp) }
+            }
+            commitDeliveryStrings(mapOf(KEY_DELETED_CLOUD_MESSAGE_TOMBSTONES to encoded.toString()))
+        }
+    private fun readCloudMessageDeletionTombstones(nowMillis: Long): Map<String, Long> {
+        val tombstones = mutableMapOf<String, Long>()
+        val encoded = prefs.getString(KEY_DELETED_CLOUD_MESSAGE_TOMBSTONES, null)
+        if (!encoded.isNullOrBlank()) {
+            runCatching {
+                val json = JSONObject(encoded)
+                val keys = json.keys()
+                while (keys.hasNext()) {
+                    val id = keys.next()
+                    val timestamp = json.optLong(id, 0L)
+                    if (id.isNotBlank() && timestamp > 0L) tombstones[id] = timestamp
+                }
+            }
+        }
+        // Migrate the short-lived StringSet format written by the first version
+        // of the deletion marker without allowing those tombstones to expire
+        // immediately during an app upgrade.
+        val legacy = runCatching {
+            prefs.getStringSet(KEY_DELETED_CLOUD_MESSAGE_IDS, emptySet()).orEmpty()
+        }.getOrDefault(emptySet())
+        legacy.filter { it.isNotBlank() }.forEach {
+            if (!tombstones.containsKey(it)) tombstones[it] = nowMillis
+        }
+        return tombstones
+    }
+
+    private fun handleMessagePacket(packet: String, lease: IdentityNetworkLease?) {
+        if (!identityLeaseIsValid(lease)) return
+        val activeLease = lease ?: return
+        when (val parsed = MessagePacketCodec.parse(packet)) {
+            is MessagePacket.Ack -> {
+                val id = parsed.id
+                saveMessageStatus(id, MsgStatus.DELIVERED)
+                runOnUiThread { refreshChatDisplay(remoteId) }
+            }
+            is MessagePacket.Read -> {
+                val id = parsed.id
+                saveMessageStatus(id, MsgStatus.READ)
+                runOnUiThread { refreshChatDisplay(remoteId) }
+            }
+            is MessagePacket.Text -> {
+                val chatId = remoteId.takeIf { it.isNotBlank() } ?: "unknown"
+                val author = contactName(chatId)
+                if (Thread.currentThread() == mainLooper.thread) {
+                    processIncomingTextPacket(packet, parsed.id, chatId, author, activeLease)
+                } else {
+                    runOnUiThread {
+                        if (identityLeaseIsValid(activeLease)) {
+                            processIncomingTextPacket(packet, parsed.id, chatId, author, activeLease)
+                        }
+                    }
+                }
+            }
+            null -> Unit
+        }
     }
 
     /**
      * Replay-protection check. msgId format is `<peerId>-<tsMs>-<seq>` set by
      * [nextMessageId]. Per-peer max (ts, seq) is persisted in encrypted prefs.
      *
-     * Accepts iff `(newTs, newSeq) > (storedTs, storedSeq)` lexicographically.
-     * On accept, updates the stored max. On reject, does not.
-     *
-     * Returns true if the message is fresh and should be processed.
+     * Pure check: the stored max advances only after durable message persistence.
      */
-    private fun acceptByReplayCounter(msgId: String): Boolean {
-        val msgParts = msgId.split("-")
-        if (msgParts.size < 3) return true  // malformed msgId — fall through to dedup set
-        val peer = msgParts[0]
-        val ts = msgParts[1].toLongOrNull() ?: return true
-        val seq = msgParts[2].toIntOrNull() ?: return true
-
-        val key = "replay_max_$peer"
-        val stored = prefs.getString(key, null)
+    private fun isAcceptedByReplayCounter(msgId: String): Boolean {
+        val candidate = replayCounterCandidate(msgId) ?: return true
+        val stored = prefs.getString(candidate.key, null)
         val (storedTs, storedSeq) = if (stored != null) {
             val sp = stored.split(":")
             (sp.getOrNull(0)?.toLongOrNull() ?: 0L) to (sp.getOrNull(1)?.toIntOrNull() ?: 0)
         } else 0L to 0
-
-        val isNewer = ts > storedTs || (ts == storedTs && seq > storedSeq)
-        if (!isNewer) return false
-
-        prefs.edit().putString(key, "$ts:$seq").apply()
-        return true
+        return candidate.timestamp > storedTs ||
+            (candidate.timestamp == storedTs && candidate.sequence > storedSeq)
     }
 
-    private fun sendAck(id: String) {
-        sendMessagePacket("ACK|$id|")
+    private data class ReplayCounterCandidate(
+        val key: String,
+        val timestamp: Long,
+        val sequence: Int
+    ) {
+        val encoded: String get() = "$timestamp:$sequence"
+    }
+
+    private fun replayCounterCandidate(msgId: String): ReplayCounterCandidate? {
+        val msgParts = msgId.split("-")
+        if (msgParts.size < 3) return null
+        val peer = msgParts[0]
+        val timestamp = msgParts[1].toLongOrNull() ?: return null
+        val sequence = msgParts[2].toIntOrNull() ?: return null
+        return ReplayCounterCandidate("replay_max_$peer", timestamp, sequence)
+    }
+
+    @android.annotation.SuppressLint("ApplySharedPref")
+    private fun markIncomingTextCommitted(msgId: String): Boolean {
+        // Keep snapshot, disk commit, and in-memory replacement under the same
+        // monitor so concurrent cloud seen updates cannot be lost. No UI,
+        // DataChannel, or external callback runs while this lock is held.
+        return commitIncomingTextMarkerSynchronized(
+            monitor = receivedMessageIds,
+            messageId = msgId,
+            currentSeen = { receivedMessageIds.toSet() },
+            commit = { updatedSeen ->
+                val editor = prefs.edit().putStringSet(KEY_SEEN_MESSAGE_IDS, updatedSeen)
+                replayCounterCandidate(msgId)?.let { candidate ->
+                    val stored = prefs.getString(candidate.key, null)
+                    val parts = stored?.split(":").orEmpty()
+                    val storedTs = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+                    val storedSeq = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                    val replayMax = if (candidate.timestamp > storedTs ||
+                        (candidate.timestamp == storedTs && candidate.sequence > storedSeq)
+                    ) {
+                        candidate.encoded
+                    } else "$storedTs:$storedSeq"
+                    editor.putString(candidate.key, replayMax)
+                }
+                editor.commit()
+            },
+            replaceSeen = { updatedSeen ->
+                receivedMessageIds.clear()
+                receivedMessageIds.addAll(updatedSeen)
+            }
+        )
+    }
+
+    private fun processIncomingTextPacket(
+        packet: String,
+        messageId: String,
+        chatId: String,
+        author: String,
+        lease: IdentityNetworkLease
+    ) {
+        if (!identityLeaseIsValid(lease)) return
+        when (incomingTextMessageProcessor(lease).process(packet, chatId, author)) {
+            IncomingTextProcessingResult.REPLAY_REJECTED ->
+                Log.d(TAG, "TXT replay rejected: $messageId")
+            IncomingTextProcessingResult.PERSISTENCE_FAILED ->
+                Log.w(TAG, "TXT persistence failed: $messageId")
+            IncomingTextProcessingResult.POST_COMMIT_FAILED ->
+                Log.w(TAG, "TXT post-commit marker failed: $messageId")
+            IncomingTextProcessingResult.LOOKUP_FAILED ->
+                Log.w(TAG, "TXT persisted lookup failed: $messageId")
+            else -> Unit
+        }
+    }
+
+    private fun onIncomingTextPersisted(
+        request: IncomingMessagePersistenceRequest,
+        lease: IdentityNetworkLease
+    ) {
+        if (!identityLeaseIsValid(lease)) return
+        incomingMsgIds.getOrPut(request.chatId) { mutableListOf() }.add(request.messageId)
+        notifyIncomingMessage(request.chatId, request.text)
+        if (binding.chatScreen.visibility == View.VISIBLE && request.chatId == remoteId) {
+            sendRead(request.messageId)
+            incomingMsgIds[request.chatId]?.remove(request.messageId)
+        }
     }
 
     private fun sendRead(id: String) {
-        sendMessagePacket("READ|$id|")
+        if (!identityNetworkLifecycle.allowsReceiptWrite()) return
+        sendMessagePacket(MessagePacketCodec.formatRead(id))
     }
 
     /** Rebuild chat bubbles — debounced 150ms to batch rapid status-tick updates. */
@@ -3111,54 +3931,50 @@ class MainActivity : AppCompatActivity() {
         return channel.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
     }
 
-    private fun retryUntilAck(id: String) {
-        ioScope.launch {
-            repeat(TEXT_RETRY_COUNT) {
-                delay(TEXT_RETRY_DELAY_MS)
-                val text = synchronized(pendingMessages) {
-                    pendingMessages[id]
-                } ?: return@launch
-                sendTextPacket(id, text)
-            }
-
-            val stillPending = synchronized(pendingMessages) {
-                pendingMessages.containsKey(id)
-            }
-            if (stillPending) {
-                runOnUiThread { binding.status.text = "Message pending: weak connection" }
-            }
-        }
-    }
-
     private fun nextMessageId(): String {
         val seq = messageSeqCounter.incrementAndGet()
         return "$localId-${System.currentTimeMillis()}-$seq"
     }
 
+    private fun hasPersistedChatMessage(chatId: String, messageId: String): Boolean =
+        synchronized(deliveryCommitLock) {
+            splitLogLines(prefs.getString(chatLogKey(chatId), "").orEmpty())
+                .any { lineMsgId(it) == messageId }
+        }
+
+    /** SharedPreferences can update its memory snapshot even when disk commit fails. */
+    private fun commitDeliveryStrings(changes: Map<String, String>): Boolean =
+        synchronized(deliveryCommitLock) {
+            val original = changes.keys.associateWith { prefs.getString(it, null) }
+            val editor = prefs.edit()
+            changes.forEach { (key, value) -> editor.putString(key, value) }
+            if (editor.commit()) return@synchronized true
+            val rollback = prefs.edit()
+            original.forEach { (key, value) -> rollback.putString(key, value) }
+            rollback.apply()
+            false
+        }
+
     private fun appendMessage(chatId: String, author: String, text: String, msgId: String? = null,
-                                replyToMsgId: String? = null, requireCommit: Boolean = false): Boolean {
+                                replyToMsgId: String? = null, requireCommit: Boolean = false,
+                                pendingFanout: String? = null): Boolean {
         // Last-line defence: blank/whitespace text must never reach the chat log.
         // Photo bubbles arrive as "[PHOTO:path]" which is not blank, so this is safe.
         if (text.isBlank()) return false
-        // Persist reply link separately from the log line so log format stays
-        // simple. Looked up by render via getReplyTarget(msgId).
-        if (msgId != null && replyToMsgId != null) {
-            prefs.edit().putString("$KEY_REPLY_PREFIX$msgId", replyToMsgId).apply()
-        }
         val update: () -> Boolean = update@{
             val log = messageLogFor(chatId)
             val originalLength = log.length
-            // Embed msgId in author field for all messages so reply-to + status
-            // lookups work for incoming too: "Me|{msgId}: text\t{ts}" outgoing,
-            // "{contactName}|{msgId}: text\t{ts}" incoming. Legacy entries
-            // (msgId == null) keep the old "{author}: text" form for compat.
-            val authorField = if (msgId != null) "$author|$msgId" else author
+            val authorField = if (msgId != null) StructuredChatEntry.authorField(author, msgId) else author
             // Escape real newlines in text so multi-line messages occupy exactly one log entry.
             //   (Unicode Line Separator) is visually invisible in normal text but safe here.
             val safeText = text.replace('\n', ' ')
             log.append(authorField).append(": ").append(safeText).append('\t').append(System.currentTimeMillis()).append('\n')
-            val editor = prefs.edit().putString(chatLogKey(chatId), log.toString())
-            val persisted = if (requireCommit) editor.commit() else {
+            val changes = mutableMapOf(chatLogKey(chatId) to log.toString())
+            if (msgId != null && replyToMsgId != null) changes["$KEY_REPLY_PREFIX$msgId"] = replyToMsgId
+            if (pendingFanout != null) changes[KEY_GROUP_FANOUT_QUEUE] = pendingFanout
+            val persisted = if (requireCommit) commitDeliveryStrings(changes) else {
+                val editor = prefs.edit()
+                changes.forEach { (key, value) -> editor.putString(key, value) }
                 editor.apply()
                 true
             }
@@ -3193,85 +4009,23 @@ class MainActivity : AppCompatActivity() {
     private var pendingRefreshJob: Job? = null
 
     /**
-     * Split a raw log string into individual message entries.
-     * Uses the structural boundary "\t{digits}\n" instead of bare "\n" so that
-     * multi-line message texts (containing real newlines) are never split into
-     * separate entries — which would cause the continuation parts to render on
-     * the wrong (incoming) side.
-     * Falls back to bare-newline split for legacy entries that lack a timestamp.
-     */
-    private fun splitLogLines(log: String): List<String> {
-        if (log.isEmpty()) return emptyList()
-        val result = mutableListOf<String>()
-        val re = Regex("""\t\d{10,}\n""")
-        var pos = 0
-        for (m in re.findAll(log)) {
-            val end = m.range.last + 1        // include the trailing \n
-            val entry = log.substring(pos, end).trimEnd('\n')
-            if (entry.isNotEmpty() && !isBlankEntry(entry)) result.add(entry)
-            pos = end
-        }
-        // Legacy entries without timestamp that might remain after pos
-        if (pos < log.length) {
-            log.substring(pos).split('\n')
-                .filter { it.isNotEmpty() && !isBlankEntry(it) }
-                .forEach { result.add(it) }
-        }
-        return result
-    }
-
-    /**
-     * True if a raw log entry has no displayable message body (whitespace only
-     * after the author marker). Filters out junk that historically polluted the
-     * unread-count badge and rendered as empty bubbles below the "New messages"
-     * divider.
-     */
-    private fun isBlankEntry(entry: String): Boolean {
-        val (_, text) = parseLineAuthorText(entry)
-        return text.isBlank()
-    }
-
-    private fun lineText(line: String): String {
-        val tab = line.lastIndexOf('\t')
-        return if (tab >= 0) line.substring(0, tab) else line
-    }
-
-    private fun lineTimestamp(line: String): Long {
-        val tab = line.lastIndexOf('\t')
-        if (tab < 0) return 0L
-        return line.substring(tab + 1).toLongOrNull() ?: 0L
-    }
-
-    /**
-     * Extract msgId embedded in log lines.
-     *
-     * New format (v1.14.20+): `"{author}|{msgId}: text"` — works for any author.
-     * Legacy outgoing-only format: `"Me|{msgId}: text"` (still covered by the
-     * same logic since "Me" has no embedded "|").
-     *
-     * Returns null for entries that pre-date the embedded-msgId format.
-     */
-    private fun lineMsgId(line: String): String? {
-        // trimStart() — same Codex v1.13.x leading-whitespace corruption fix
-        // as in parseLineAuthorText().
-        val text = lineText(line).trimStart()
-        val sep = text.indexOf(": ")
-        if (sep < 0) return null
-        val authorField = text.substring(0, sep)
-        val pipe = authorField.indexOf('|')
-        if (pipe < 0) return null
-        val msgId = authorField.substring(pipe + 1)
-        return msgId.takeIf { it.isNotBlank() }
-    }
-
-    /**
      * Persist msgId→status to SharedPreferences AND update in-memory map.
      * Use this instead of direct messageStatuses[id] = ... assignment.
      */
-    private fun saveMessageStatus(msgId: String, status: MsgStatus) {
-        messageStatuses[msgId] = status
-        prefs.edit().putString("mst_$msgId", status.name).apply()
-    }
+    private fun saveMessageStatus(msgId: String, status: MsgStatus, requireCommit: Boolean = false): Boolean =
+        synchronized(messageStatuses) {
+            val current = getMessageStatus(msgId)
+            val updated = maxOf(current ?: status, status)
+            if (current == updated && !requireCommit) return@synchronized true
+            val key = "mst_$msgId"
+            if (requireCommit) {
+                if (!commitDeliveryStrings(mapOf(key to updated.name))) return@synchronized false
+            } else {
+                prefs.edit().putString(key, updated.name).apply()
+            }
+            messageStatuses[msgId] = updated
+            true
+        }
 
     /**
      * Look up status for msgId: in-memory first, then SharedPreferences (lazy load).
@@ -3285,19 +4039,6 @@ class MainActivity : AppCompatActivity() {
         return status
     }
 
-    private fun parseLineAuthorText(line: String): Pair<String, String> {
-        val text = lineText(line).trimStart()
-        // Generic "{author}|{msgId}: body" — author = part before "|".
-        // Covers v1.14.20+ embedded-msgId-for-all-authors format.
-        val ci = text.indexOf(": ")
-        if (ci < 0) return "" to text
-        val authorField = text.substring(0, ci)
-        val body = text.substring(ci + 2)
-        val pipe = authorField.indexOf('|')
-        val author = if (pipe >= 0) authorField.substring(0, pipe) else authorField
-        return author to body
-    }
-
     /**
      * Fan-out group send: encrypt the same plaintext under each member's pubkey
      * (sender excluded), write a /messages doc per recipient with a shared
@@ -3308,63 +4049,105 @@ class MainActivity : AppCompatActivity() {
      * one bubble in their own chat log.
      */
     private fun sendGroupMessage(groupId: String, text: String) {
-        val firestore = firestoreOrWarn() ?: return
-        val members = groupMembers(groupId).filter { it != localId }
+        if (!identityReadyForSend()) return
+        firestoreOrWarn() ?: return
+        val members = groupMembers(groupId).filterTo(linkedSetOf()) { it != localId }
         if (members.isEmpty()) {
             Toast.makeText(this, "Group has no other members", Toast.LENGTH_SHORT).show()
             return
         }
         val msgId = nextMessageId()
         val replyTo = replyingToMsgId
-        binding.btnSend.isEnabled = false
-
-        // Save sender's local bubble first so the user sees instant feedback.
-        appendMessage(groupId, "Me", text, msgId, replyToMsgId = replyTo)
+        val queue = readGroupFanout() ?: return
+        val pending = PendingGroupFanout(localId, groupId, msgId, text, replyTo, members)
+        if (!appendMessage(groupId, "Me", text, msgId, replyToMsgId = replyTo, requireCommit = true,
+                pendingFanout = GroupFanoutQueue.encode(queue + pending))) {
+            traceCloudDelivery("group-queue-commit-failed", msgId)
+            binding.chatStatus.text = "Message could not be saved"
+            return
+        }
         cancelReply()
         binding.messageInput.text?.clear()
-        saveMessageStatus(msgId, MsgStatus.SENT)
+        traceCloudDelivery("group-queue-committed", msgId)
+        binding.chatStatus.text = "Group delivery queued"
+    }
 
-        val pending = java.util.concurrent.atomic.AtomicInteger(members.size)
-        members.forEach { memberId ->
-            firestore.collection("users").document(memberId).get()
-                .addOnSuccessListener { userDoc ->
-                    val publicKeyB64 = userDoc.getString("messagePublicKey")
-                    if (publicKeyB64.isNullOrBlank()) {
-                        Log.w(TAG, "group send: $memberId missing pubkey")
-                        if (pending.decrementAndGet() == 0) runOnUiThread { binding.btnSend.isEnabled = true }
-                        return@addOnSuccessListener
-                    }
-                    val encrypted = runCatching { encryptMessageFor(text, publicKeyB64) }.getOrNull()
-                    if (encrypted == null) {
-                        if (pending.decrementAndGet() == 0) runOnUiThread { binding.btnSend.isEnabled = true }
-                        return@addOnSuccessListener
-                    }
-                    val docId = "$msgId-$memberId"
-                    val message = mutableMapOf<String, Any>(
-                        "from" to localId,
-                        "to" to memberId,
-                        "groupId" to groupId,
-                        "encryptedKey" to encrypted.encryptedKey,
-                        "iv" to encrypted.iv,
-                        "cipherText" to encrypted.cipherText,
-                        "messageAlgorithm" to AES_MESSAGE_ALGORITHM,
-                        "keyAlgorithm" to encrypted.keyAlgorithm,
-                        "createdAt" to System.currentTimeMillis()
-                    )
-                    if (replyTo != null) message["replyTo"] = replyTo
-                    firestore.collection("messages").document(docId).set(message)
-                        .addOnFailureListener { e -> Log.w(TAG, "group send to $memberId failed: ${e.message}") }
-                        .addOnCompleteListener {
-                            if (pending.decrementAndGet() == 0) runOnUiThread {
-                                binding.btnSend.isEnabled = true
-                                binding.chatStatus.text = "Sent to ${members.size} members"
+    private fun readGroupFanout(): List<PendingGroupFanout>? =
+        runCatching { GroupFanoutQueue.decode(prefs.getString(KEY_GROUP_FANOUT_QUEUE, null)) }
+            .onFailure { Log.w(TAG, "could not read group delivery queue") }
+            .getOrNull()
+
+    private fun confirmGroupFanout(groupId: String?, messageId: String, documentId: String, recipient: String): Boolean {
+        val rows = readGroupFanout() ?: return false
+        val updated = GroupFanoutQueue.confirm(rows, localId, groupId, messageId, documentId, recipient)
+        if (updated == rows) return true
+        val changes = mutableMapOf(KEY_GROUP_FANOUT_QUEUE to GroupFanoutQueue.encode(updated))
+        if (!commitDeliveryStrings(changes)) return false
+        groupRetryAfter.remove(documentId)
+        return true
+    }
+
+    private suspend fun retryGroupFanout(lease: IdentityNetworkLease?, scope: CoroutineScope) =
+        withContext(Dispatchers.Main) {
+            if (!identityLeaseIsValid(lease)) return@withContext
+            val firestore = db ?: return@withContext
+            val rows = readGroupFanout() ?: return@withContext
+            val now = android.os.SystemClock.elapsedRealtime()
+            for (row in rows) {
+                if (row.sender != localId) continue
+                for (recipient in row.recipients) {
+                    if (groupWritesInFlight.size >= 8) return@withContext
+                    val id = row.documentId(recipient)
+                    if ((groupRetryAfter[id] ?: 0L) > now || !groupWritesInFlight.add(id)) continue
+                    scope.launch(Dispatchers.Main, start = CoroutineStart.UNDISPATCHED) {
+                        try {
+                            if (!identityLeaseIsValid(lease)) return@launch
+                            traceCloudDelivery("group-attempt", id)
+                            val user = firestore.collection("users").document(recipient).get(Source.SERVER).await()
+                            val key = user.getString("messagePublicKey")?.takeIf(String::isNotBlank)
+                                ?: error("recipient key unavailable")
+                            val encrypted = withContext(Dispatchers.IO) { encryptMessageFor(row.text, key) }
+                            if (!identityLeaseIsValid(lease)) return@launch
+                            if (readGroupFanout()?.none { it.messageId == row.messageId && recipient in it.recipients } != false) {
+                                return@launch
                             }
+                            val message = mutableMapOf<String, Any>(
+                                "from" to row.sender, "to" to recipient, "canonicalMessageId" to row.messageId,
+                                "groupId" to row.group, "groupDocId" to row.group.removePrefix(GROUP_ID_PREFIX),
+                                "encryptedKey" to encrypted.encryptedKey, "iv" to encrypted.iv,
+                                "cipherText" to encrypted.cipherText, "messageAlgorithm" to AES_MESSAGE_ALGORITHM,
+                                "keyAlgorithm" to encrypted.keyAlgorithm,
+                                "createdAt" to com.google.firebase.firestore.FieldValue.serverTimestamp()
+                            )
+                            row.replyTo?.let { message["replyTo"] = it }
+                            firestore.collection("messages").document(id).set(message).await()
+                            if (!identityLeaseIsValid(lease)) return@launch
+                            if (confirmGroupFanout(row.group, row.messageId, id, recipient)) {
+                                saveMessageStatus(row.messageId, MsgStatus.SENT)
+                                traceCloudDelivery("group-confirmed", id)
+                                if (remoteId == row.group) {
+                                    val remaining = readGroupFanout()?.firstOrNull { it.messageId == row.messageId }
+                                    binding.chatStatus.text = if (remaining == null) "Group delivery sent"
+                                        else "Group delivery pending for ${remaining.recipients.size} members"
+                                }
+                            } else {
+                                deferGroupRetry(id)
+                            }
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            if (identityLeaseIsValid(lease)) deferGroupRetry(id)
+                        } finally {
+                            groupWritesInFlight.remove(id)
                         }
+                    }
                 }
-                .addOnFailureListener {
-                    if (pending.decrementAndGet() == 0) runOnUiThread { binding.btnSend.isEnabled = true }
-                }
+            }
         }
+
+    private fun deferGroupRetry(documentId: String) {
+        traceCloudDelivery("group-retry-pending", documentId)
+        groupRetryAfter[documentId] = android.os.SystemClock.elapsedRealtime() + 60_000L
     }
 
     /** Look up the msgId this message is a reply to, or null. */
@@ -3417,6 +4200,7 @@ class MainActivity : AppCompatActivity() {
      * Creator becomes the admin and is auto-added to members.
      */
     private fun showNewGroupDialog() {
+        if (!identityReadyForSend()) return
         val contacts = savedContactIds().sortedBy { contactName(it).lowercase(Locale.US) }
         if (contacts.isEmpty()) {
             Toast.makeText(this, "Add some contacts first", Toast.LENGTH_SHORT).show()
@@ -3459,9 +4243,10 @@ class MainActivity : AppCompatActivity() {
                 val rawId = java.util.UUID.randomUUID().toString().take(12).uppercase(Locale.US)
                 val groupId = "$GROUP_ID_PREFIX$rawId"
                 val members = (selected + localId).distinct()
-                saveGroup(groupId, name, members, localId)
-                renderContacts()
-                openChat(groupId)
+                saveGroup(groupId, name, members, localId) {
+                    renderContacts()
+                    openChat(groupId)
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -3473,13 +4258,16 @@ class MainActivity : AppCompatActivity() {
      * propagate to this device.
      */
     private fun discoverGroup(groupId: String) {
+        val lease = captureIdentityLease() ?: return
         val rawId = groupId.removePrefix(GROUP_ID_PREFIX)
         db?.collection("groups")?.document(rawId)?.get()
             ?.addOnSuccessListener { snap ->
+                if (!identityLeaseIsValid(lease)) return@addOnSuccessListener
                 val name = snap.getString("name") ?: return@addOnSuccessListener
                 @Suppress("UNCHECKED_CAST")
                 val members = (snap.get("members") as? List<String>) ?: return@addOnSuccessListener
                 val adminId = snap.getString("adminId") ?: return@addOnSuccessListener
+                if (!identityLeaseIsValid(lease)) return@addOnSuccessListener
                 // Persist locally without re-writing to /groups (the doc already exists).
                 prefs.edit()
                     .putStringSet(KEY_GROUP_IDS, savedGroupIds() + groupId)
@@ -3488,7 +4276,10 @@ class MainActivity : AppCompatActivity() {
                     .putString("$KEY_GROUP_ADMIN_PREFIX$groupId", adminId)
                     .apply()
                 listenToGroup(groupId)
-                runOnUiThread { if (binding.contactListScreen.visibility == View.VISIBLE) renderContacts() }
+                runOnUiThread {
+                    if (!identityLeaseIsValid(lease)) return@runOnUiThread
+                    if (binding.contactListScreen.visibility == View.VISIBLE) renderContacts()
+                }
             }
             ?.addOnFailureListener { e -> Log.w(TAG, "discoverGroup($groupId) failed: ${e.message}") }
     }
@@ -3497,20 +4288,33 @@ class MainActivity : AppCompatActivity() {
 
     /** Subscribe to admin-driven edits on /groups/{rawId}. Idempotent. */
     private fun listenToGroup(groupId: String) {
+        val lease = captureIdentityLease() ?: return
         if (groupListeners.containsKey(groupId)) return
         val rawId = groupId.removePrefix(GROUP_ID_PREFIX)
         val reg = db?.collection("groups")?.document(rawId)
-            ?.addSnapshotListener { snap, _ ->
+            ?.addSnapshotListener { snap, error ->
+                if (!identityLeaseIsValid(lease)) return@addSnapshotListener
+                if (error != null) {
+                    if (error.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        // Rules hide both removed groups and transiently unauthorized reads.
+                        // Preserve local history until the trusted callable confirms removal.
+                        confirmGroupMembershipAfterDenied(groupId, lease)
+                    } else {
+                        Log.w(TAG, "group listener failed groupId=$groupId: ${error.message}")
+                    }
+                    return@addSnapshotListener
+                }
                 snap ?: return@addSnapshotListener
                 if (!snap.exists()) {
-                    // Group was deleted by admin — drop it locally.
-                    leaveGroupLocally(groupId)
+                    // Offline/cache misses are not authoritative. Confirm via Admin callable.
+                    confirmGroupMembershipAfterDenied(groupId, lease)
                     return@addSnapshotListener
                 }
                 val name = snap.getString("name") ?: return@addSnapshotListener
                 @Suppress("UNCHECKED_CAST")
                 val members = (snap.get("members") as? List<String>) ?: return@addSnapshotListener
                 val adminId = snap.getString("adminId") ?: return@addSnapshotListener
+                if (!identityLeaseIsValid(lease)) return@addSnapshotListener
                 // If we were removed by admin, treat as forced leave.
                 if (localId !in members) {
                     leaveGroupLocally(groupId)
@@ -3522,6 +4326,7 @@ class MainActivity : AppCompatActivity() {
                     .putString("$KEY_GROUP_ADMIN_PREFIX$groupId", adminId)
                     .apply()
                 runOnUiThread {
+                    if (!identityLeaseIsValid(lease)) return@runOnUiThread
                     if (remoteId == groupId) {
                         binding.chatTitle.text = "👥 $name"
                         binding.chatPeerId.text = "${members.size} members"
@@ -3532,57 +4337,102 @@ class MainActivity : AppCompatActivity() {
         groupListeners[groupId] = reg
     }
 
+    private fun confirmGroupMembershipAfterDenied(groupId: String, lease: IdentityNetworkLease) {
+        groupListeners.remove(groupId)?.remove()
+        val rawId = groupId.removePrefix(GROUP_ID_PREFIX)
+        com.google.firebase.functions.FirebaseFunctions.getInstance()
+            .getHttpsCallable("confirmGroupMembership").call(mapOf("groupId" to rawId))
+            .addOnSuccessListener { response ->
+                if (!identityLeaseIsValid(lease)) return@addOnSuccessListener
+                val data = response.data as? Map<*, *>
+                val exists = data?.get("exists") as? Boolean
+                val member = data?.get("member") as? Boolean
+                if (GroupMembershipConfirmationPolicy.shouldRemove(true, exists, member)) {
+                    leaveGroupLocally(groupId)
+                } else {
+                    scheduleGroupListenerRetry(groupId, lease)
+                }
+            }
+            .addOnFailureListener { error ->
+                if (!identityLeaseIsValid(lease)) return@addOnFailureListener
+                Log.w(TAG, "membership confirmation unavailable groupId=$groupId: ${error.message}")
+                scheduleGroupListenerRetry(groupId, lease)
+            }
+    }
+
+    private fun scheduleGroupListenerRetry(groupId: String, lease: IdentityNetworkLease) {
+        android.os.Handler(mainLooper).postDelayed({
+            if (identityLeaseIsValid(lease) && groupId in savedGroupIds() &&
+                !groupListeners.containsKey(groupId)) {
+                listenToGroup(groupId)
+            }
+        }, GROUP_MEMBERSHIP_RETRY_MS)
+    }
+
     /** Drop a group from local storage (member kicked, admin deleted, or self-leave). */
     private fun leaveGroupLocally(groupId: String) {
-        groupListeners.remove(groupId)?.remove()
-        prefs.edit()
-            .putStringSet(KEY_GROUP_IDS, savedGroupIds() - groupId)
-            .remove("$KEY_GROUP_NAME_PREFIX$groupId")
-            .remove("$KEY_GROUP_MEMBERS_PREFIX$groupId")
-            .remove("$KEY_GROUP_ADMIN_PREFIX$groupId")
-            .remove(chatLogKey(groupId))
-            .remove("$KEY_CHAT_READ_PREFIX$groupId")
-            .apply()
-        messageLogs.remove(groupId)
-        runOnUiThread {
-            if (remoteId == groupId) {
-                remoteId = ""
-                showContactList()
-            } else {
-                renderContacts()
+        val ids = splitLogLines(messageLogFor(groupId).toString()).mapNotNull(::lineMsgId)
+        deleteAfterCloudTombstones(ids) {
+            groupListeners.remove(groupId)?.remove()
+            prefs.edit()
+                .putStringSet(KEY_GROUP_IDS, savedGroupIds() - groupId)
+                .remove("$KEY_GROUP_NAME_PREFIX$groupId")
+                .remove("$KEY_GROUP_MEMBERS_PREFIX$groupId")
+                .remove("$KEY_GROUP_ADMIN_PREFIX$groupId")
+                .remove(chatLogKey(groupId))
+                .remove("$KEY_CHAT_READ_PREFIX$groupId")
+                .apply()
+            messageLogs.remove(groupId)
+            runOnUiThread {
+                if (remoteId == groupId) {
+                    remoteId = ""
+                    showContactList()
+                } else {
+                    renderContacts()
+                }
             }
         }
     }
 
-    /** Admin-only: write updated members list back to /groups/{rawId}. */
+    /** Admin-only: validate and update the group through the trusted callable. */
     private fun updateGroupMembers(groupId: String, newMembers: List<String>, newName: String? = null) {
+        if (!identityReadyForSend()) return
+        val lease = captureIdentityLease() ?: return
         val rawId = groupId.removePrefix(GROUP_ID_PREFIX)
-        val patch = mutableMapOf<String, Any>("members" to newMembers)
-        if (newName != null) patch["name"] = newName
-        db?.collection("groups")?.document(rawId)?.update(patch)
-            ?.addOnFailureListener { e ->
-                runOnUiThread { Toast.makeText(this, "Update failed: ${e.message}", Toast.LENGTH_SHORT).show() }
+        val data = mapOf(
+            "groupId" to rawId,
+            "members" to newMembers,
+            "name" to (newName ?: groupName(groupId))
+        )
+        com.google.firebase.functions.FirebaseFunctions.getInstance()
+            .getHttpsCallable("upsertGroup").call(data)
+            .addOnFailureListener { e ->
+                runOnUiThread {
+                    if (!identityLeaseIsValid(lease)) return@runOnUiThread
+                    Toast.makeText(this, "Update failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
             }
     }
 
     /** Self-leave: remove self from group's member list, then drop locally. */
     private fun leaveGroup(groupId: String) {
+        if (!identityReadyForSend()) return
+        val lease = captureIdentityLease() ?: return
         val rawId = groupId.removePrefix(GROUP_ID_PREFIX)
-        val currentMembers = groupMembers(groupId)
-        val newMembers = currentMembers.filter { it != localId }
         val adminId = groupAdmin(groupId)
-        if (adminId == localId) {
-            // Admin can't leave — must delete or transfer first. Force delete on leave.
-            db?.collection("groups")?.document(rawId)?.delete()
-                ?.addOnFailureListener { e -> Log.w(TAG, "group delete failed: ${e.message}") }
-        } else {
-            // Non-admin leave: only admin can rewrite members in v1.14.21 rules.
-            // Work around: ask the admin via a /messages text packet. For MVP,
-            // just delete locally — server will keep stale member list until
-            // admin removes us. Future: server-side "request leave" function.
-            Log.d(TAG, "Self-leave: ${groupId}; admin will see stale entry until they remove us")
-        }
-        leaveGroupLocally(groupId)
+        val callable = if (adminId == localId) "deleteGroup" else "leaveGroup"
+        com.google.firebase.functions.FirebaseFunctions.getInstance()
+            .getHttpsCallable(callable).call(mapOf("groupId" to rawId))
+            .addOnSuccessListener {
+                if (identityLeaseIsValid(lease)) leaveGroupLocally(groupId)
+            }
+            .addOnFailureListener { error ->
+                Log.w(TAG, "$callable failed groupId=$groupId: ${error.message}")
+                runOnUiThread {
+                    if (!identityLeaseIsValid(lease)) return@runOnUiThread
+                    Toast.makeText(this, "Could not leave group: ${error.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
     }
 
     private fun showGroupInfo(groupId: String) {
@@ -3673,24 +4523,48 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    /** Persist a newly-created group locally. Also writes the /groups Firestore doc. */
-    private fun saveGroup(id: String, name: String, members: List<String>, adminId: String) {
-        prefs.edit()
-            .putStringSet(KEY_GROUP_IDS, savedGroupIds() + id)
-            .putString("$KEY_GROUP_NAME_PREFIX$id", name)
-            .putString("$KEY_GROUP_MEMBERS_PREFIX$id", members.joinToString(","))
-            .putString("$KEY_GROUP_ADMIN_PREFIX$id", adminId)
-            .apply()
+    /** Create remotely first; only confirmed groups may enter local storage/UI. */
+    private fun saveGroup(
+        id: String,
+        name: String,
+        members: List<String>,
+        adminId: String,
+        onSaved: () -> Unit
+    ) {
+        if (!identityReadyForSend()) return
+        val lease = captureIdentityLease() ?: return
         val rawId = id.removePrefix(GROUP_ID_PREFIX)
-        db?.collection("groups")?.document(rawId)?.set(
+        com.google.firebase.functions.FirebaseFunctions.getInstance()
+            .getHttpsCallable("upsertGroup").call(
             mapOf(
+                "groupId" to rawId,
                 "name" to name,
-                "members" to members,
-                "adminId" to adminId,
-                "createdAt" to System.currentTimeMillis()
+                "members" to members
             )
-        )?.addOnFailureListener { e -> Log.w(TAG, "group write failed: ${e.message}") }
-        listenToGroup(id)
+        ).addOnSuccessListener {
+            if (!identityLeaseIsValid(lease) ||
+                !GroupCreationPersistencePolicy.shouldPersist(serverConfirmed = true)) {
+                return@addOnSuccessListener
+            }
+            val persisted = prefs.edit()
+                .putStringSet(KEY_GROUP_IDS, savedGroupIds() + id)
+                .putString("$KEY_GROUP_NAME_PREFIX$id", name)
+                .putString("$KEY_GROUP_MEMBERS_PREFIX$id", members.joinToString(","))
+                .putString("$KEY_GROUP_ADMIN_PREFIX$id", adminId)
+                .commit()
+            if (!persisted) {
+                Log.w(TAG, "group local persistence failed after server create id=$id")
+                return@addOnSuccessListener
+            }
+            listenToGroup(id)
+            onSaved()
+        }.addOnFailureListener { e ->
+            Log.w(TAG, "group write failed: ${e.message}")
+            if (identityLeaseIsValid(lease) &&
+                !GroupCreationPersistencePolicy.shouldPersist(serverConfirmed = false)) {
+                Toast.makeText(this, "Could not create group: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     /** Bring up all snapshot listeners for groups we already know about. */
@@ -3788,16 +4662,16 @@ class MainActivity : AppCompatActivity() {
                 this@MainActivity,
                 if (isOutgoing) R.drawable.bg_bubble_out else R.drawable.bg_bubble_in
             )
-            val pad = (12 * dp).toInt()
-            val padV = (8 * dp).toInt()
+            val pad = (14 * dp).toInt()
+            val padV = (10 * dp).toInt()
             setPadding(pad, padV, pad, padV)
 
             // Group chats: show sender's name above the message for incoming bubbles.
             if (senderLabel != null) {
                 addView(android.widget.TextView(this@MainActivity).apply {
                     this.text = senderLabel
-                    textSize = 11f
-                    setTextColor(0xFF4FC3F7.toInt())
+                    textSize = 12f
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent))
                     setTypeface(typeface, android.graphics.Typeface.BOLD)
                     setPadding(0, 0, 0, (2 * dp).toInt())
                 })
@@ -3807,12 +4681,8 @@ class MainActivity : AppCompatActivity() {
             if (replyPreview != null) {
                 addView(android.widget.LinearLayout(this@MainActivity).apply {
                     orientation = android.widget.LinearLayout.HORIZONTAL
-                    background = android.graphics.drawable.GradientDrawable().apply {
-                        shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                        cornerRadius = 6 * dp
-                        setColor(0x33FFFFFF)
-                    }
-                    setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+                    background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_reply_quote)
+                    setPadding((8 * dp).toInt(), (6 * dp).toInt(), (8 * dp).toInt(), (6 * dp).toInt())
                     layoutParams = android.widget.LinearLayout.LayoutParams(
                         android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
                         android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
@@ -3821,12 +4691,12 @@ class MainActivity : AppCompatActivity() {
                     addView(android.view.View(this@MainActivity).apply {
                         layoutParams = android.widget.LinearLayout.LayoutParams((3 * dp).toInt(), android.widget.LinearLayout.LayoutParams.MATCH_PARENT)
                             .apply { rightMargin = (6 * dp).toInt() }
-                        setBackgroundColor(0xFF4FC3F7.toInt())
+                        setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.accent))
                     })
                     addView(android.widget.TextView(this@MainActivity).apply {
                         this.text = replyPreview
                         textSize = 12f
-                        setTextColor(0xFFCCCCCC.toInt())
+                        setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
                         maxLines = 2
                     })
                 })
@@ -3834,7 +4704,8 @@ class MainActivity : AppCompatActivity() {
 
             addView(android.widget.TextView(this@MainActivity).apply {
                 this.text = text
-                textSize = 15f
+                textSize = 16f
+                setLineSpacing(2 * dp, 1f)
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
             })
 
@@ -3851,14 +4722,14 @@ class MainActivity : AppCompatActivity() {
                     if (time != null) {
                         addView(android.widget.TextView(this@MainActivity).apply {
                             this.text = time
-                            textSize = 10f
-                            setTextColor(0xFF888888.toInt())
+                            textSize = 11f
+                            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_metadata))
                             includeFontPadding = false
                         })
                     }
                     if (status != null) {
-                        val gray = 0xFF888888.toInt()
-                        val blue = 0xFF4FC3F7.toInt()
+                        val gray = ContextCompat.getColor(this@MainActivity, R.color.text_metadata)
+                        val blue = ContextCompat.getColor(this@MainActivity, R.color.accent)
                         val (mark, color) = when (status) {
                             MsgStatus.SENT      -> "✓"  to gray
                             MsgStatus.DELIVERED -> "✓✓" to gray
@@ -3888,16 +4759,16 @@ class MainActivity : AppCompatActivity() {
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = (3 * dp).toInt()
-                bottomMargin = (3 * dp).toInt()
+                topMargin = (5 * dp).toInt()
+                bottomMargin = (5 * dp).toInt()
             }
             addView(bubbleLayout, android.widget.FrameLayout.LayoutParams(
                 android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
                 android.view.ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
                 gravity = if (isOutgoing) android.view.Gravity.END else android.view.Gravity.START
-                leftMargin = if (!isOutgoing) (12 * dp).toInt() else (52 * dp).toInt()
-                rightMargin = if (isOutgoing) (12 * dp).toInt() else (52 * dp).toInt()
+                marginStart = if (isOutgoing) (36 * dp).toInt() else 0
+                marginEnd = if (isOutgoing) 0 else (36 * dp).toInt()
             })
         }
     }
@@ -3956,8 +4827,9 @@ class MainActivity : AppCompatActivity() {
                         PhotoState.FAILED  -> "⚠️ Not delivered"
                         PhotoState.OK      -> ""
                     }
-                    textSize = 11f
-                    setTextColor(if (photoState == PhotoState.FAILED) 0xFFE57373.toInt() else 0xFFAAAAAA.toInt())
+                    textSize = 12f
+                    setTextColor(ContextCompat.getColor(this@MainActivity,
+                        if (photoState == PhotoState.FAILED) R.color.danger else R.color.text_metadata))
                     gravity = android.view.Gravity.END
                     setPadding(0, (2 * dp).toInt(), 0, 0)
                 })
@@ -3965,8 +4837,8 @@ class MainActivity : AppCompatActivity() {
             if (time != null) {
                 addView(android.widget.TextView(this@MainActivity).apply {
                     this.text = time
-                    textSize = 10f
-                    setTextColor(0xFF666666.toInt())
+                    textSize = 11f
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_metadata))
                     gravity = android.view.Gravity.END
                     setPadding(0, (2 * dp).toInt(), 0, 0)
                 })
@@ -3982,16 +4854,16 @@ class MainActivity : AppCompatActivity() {
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = (3 * dp).toInt()
-                bottomMargin = (3 * dp).toInt()
+                topMargin = (5 * dp).toInt()
+                bottomMargin = (5 * dp).toInt()
             }
             addView(bubbleLayout, android.widget.FrameLayout.LayoutParams(
                 android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
                 android.view.ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
                 gravity = if (isOutgoing) android.view.Gravity.END else android.view.Gravity.START
-                leftMargin = if (!isOutgoing) (12 * dp).toInt() else (52 * dp).toInt()
-                rightMargin = if (isOutgoing) (12 * dp).toInt() else (52 * dp).toInt()
+                marginStart = if (isOutgoing) (36 * dp).toInt() else 0
+                marginEnd = if (isOutgoing) 0 else (36 * dp).toInt()
             })
         }
     }
@@ -4012,20 +4884,18 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = android.widget.LinearLayout.LayoutParams(0, (1 * dp).toInt(), 1f).apply {
                     rightMargin = (8 * dp).toInt()
                 }
-                setBackgroundColor(0xFF555555.toInt())
-                alpha = 0.5f
+                setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.line))
             })
             addView(android.widget.TextView(this@MainActivity).apply {
                 text = "New messages"
                 textSize = 11f
-                setTextColor(0xFF888888.toInt())
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
             })
             addView(android.view.View(this@MainActivity).apply {
                 layoutParams = android.widget.LinearLayout.LayoutParams(0, (1 * dp).toInt(), 1f).apply {
                     leftMargin = (8 * dp).toInt()
                 }
-                setBackgroundColor(0xFF555555.toInt())
-                alpha = 0.5f
+                setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.line))
             })
         }
     }
@@ -4090,19 +4960,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun deleteContact(id: String) {
-        val newSet = savedContactIds().toMutableSet().apply { remove(id) }
-        prefs.edit()
-            .putStringSet(KEY_CONTACT_IDS, newSet)
-            .remove("$KEY_CONTACT_PREFIX$id")
-            .remove("$KEY_CHAT_LOG_PREFIX$id")
-            .remove("$KEY_CHAT_READ_PREFIX$id")
-            .apply()
-        messageLogs.remove(id)
-        if (remoteId == id) {
-            remoteId = ""
-            showContactList()
-        } else {
-            renderContacts()
+        val ids = splitLogLines(messageLogFor(id).toString()).mapNotNull(::lineMsgId)
+        deleteAfterCloudTombstones(ids) {
+            val newSet = savedContactIds().toMutableSet().apply { remove(id) }
+            prefs.edit()
+                .putStringSet(KEY_CONTACT_IDS, newSet)
+                .remove("$KEY_CONTACT_PREFIX$id")
+                .remove("$KEY_CHAT_LOG_PREFIX$id")
+                .remove("$KEY_CHAT_READ_PREFIX$id")
+                .apply()
+            messageLogs.remove(id)
+            if (remoteId == id) {
+                remoteId = ""
+                showContactList()
+            } else {
+                renderContacts()
+            }
         }
     }
 
@@ -4154,14 +5027,16 @@ class MainActivity : AppCompatActivity() {
         val allLines = splitLogLines(messageLogFor(chatId).toString()).toMutableList()
         val idx = allLines.indexOfFirst { lineTimestamp(it) == lineTs }
         if (idx < 0) return
-        allLines.removeAt(idx)
-        val newLog = allLines.joinToString("") { "$it\n" }
-        messageLogs[chatId] = StringBuilder(newLog)
-        prefs.edit()
-            .putString(chatLogKey(chatId), newLog)
-            .putInt("$KEY_CHAT_READ_PREFIX$chatId", allLines.size)
-            .apply()
-        refreshChatDisplay(chatId)
+        deleteAfterCloudTombstones(listOfNotNull(lineMsgId(allLines[idx]))) {
+            allLines.removeAt(idx)
+            val newLog = allLines.joinToString("") { "$it\n" }
+            messageLogs[chatId] = StringBuilder(newLog)
+            prefs.edit()
+                .putString(chatLogKey(chatId), newLog)
+                .putInt("$KEY_CHAT_READ_PREFIX$chatId", allLines.size)
+                .apply()
+            refreshChatDisplay(chatId)
+        }
     }
 
     // ─── App lock (PIN / biometric) ──────────────────────────────────────────
@@ -4394,51 +5269,64 @@ class MainActivity : AppCompatActivity() {
 
     // ─── Backup / Restore ────────────────────────────────────────────────────
 
-    /**
-     * Legacy v2 derivation (single SHA-256). Kept for restoring older backup files.
-     * v3 backups use PBKDF2 with a per-backup random salt instead.
-     */
-    private fun deriveBackupAesKeyV2(photoSecret: ByteArray): SecretKey {
-        val info = "xlink-backup-v1:".toByteArray(Charsets.UTF_8)
-        return SecretKeySpec(sha256(info + photoSecret), "AES")
-    }
-
-    /**
-     * v3 derivation: PBKDF2-HMAC-SHA256 over the photo secret with a random 16-byte
-     * salt + 600k iterations. Per-backup salt means two backups from the same photo
-     * yield different ciphertexts; PBKDF2 iterations defeat GPU brute-force.
-     */
-    private fun deriveBackupAesKeyV3(photoSecret: ByteArray, salt: ByteArray): SecretKey {
-        val derived = pbkdf2(photoSecret, salt, BACKUP_PBKDF2_ITERS, 32)
-        return SecretKeySpec(derived, "AES")
-    }
-
-    private fun exportBackupWithPhotoKey() {
-        val secretB64 = prefs.getString(KEY_PHOTO_ACCOUNT_SECRET, null)
-        if (secretB64 != null) {
-            // Have the photo-derived secret — use it (canonical path).
-            pendingBackupPhotoSecret = b64decode(secretB64)
-            backupFileLauncher.launch("xlink_backup_${System.currentTimeMillis()}.xlinkbak")
-            return
+    private fun exportBackupWithCurrentAccountKey() {
+        when (val selection = currentAccountBackupSecret()) {
+            is BackupSecretSelection.Available -> {
+                pendingBackupSecret = selection.secret
+                backupFileLauncher.launch("xlink_backup_${System.currentTimeMillis()}.xlinkbak")
+            }
+            is BackupSecretSelection.Unavailable -> Toast.makeText(
+                this,
+                "Account backup key unavailable: ${selection.reason}",
+                Toast.LENGTH_LONG
+            ).show()
+            BackupSecretSelection.NoAccount -> promptBackupPasswordAndExport()
         }
-        // Fallback: derive a backup key from a user-supplied password so the
-        // user doesn't have to re-do the photo+password login flow just to
-        // export. On restore, the same password is required.
-        promptBackupPasswordAndExport()
     }
 
     private fun promptRestoreCredential() {
         AlertDialog.Builder(this)
             .setTitle("Restore backup")
-            .setMessage("Was this backup exported with a photo login or with a backup password?")
-            .setPositiveButton("Password") { _, _ -> promptRestorePasswordAndImport() }
-            .setNegativeButton("Photo") { _, _ ->
-                Toast.makeText(this, "Now select your login photo", Toast.LENGTH_LONG).show()
-                backupRestorePhotoLauncher.launch("image/*")
+            .setItems(arrayOf("Current account", "Backup password", "Legacy login photo")) { _, which ->
+                when (which) {
+                    0 -> restoreWithCurrentAccount()
+                    1 -> promptRestorePasswordAndImport()
+                    2 -> {
+                        Toast.makeText(this, "Now select your login photo", Toast.LENGTH_LONG).show()
+                        backupRestorePhotoLauncher.launch("image/*")
+                    }
+                }
             }
-            .setNeutralButton("Cancel") { _, _ -> pendingRestoreUri = null }
+            .setNegativeButton("Cancel") { _, _ -> pendingRestoreUri = null }
             .setCancelable(false)
             .show()
+    }
+
+    private fun currentAccountBackupSecret(): BackupSecretSelection =
+        selectCurrentAccountBackupSecret(
+            localId = prefs.getString(KEY_LOCAL_ID, null),
+            v2SecretB64 = prefs.getString(KEY_V2_CRYPTO_SECRET, null),
+            legacyV1SecretB64 = prefs.getString(KEY_PHOTO_ACCOUNT_SECRET, null)
+        )
+
+    private fun restoreWithCurrentAccount() {
+        val restoreUri = pendingRestoreUri ?: return
+        when (val selection = currentAccountBackupSecret()) {
+            is BackupSecretSelection.Available -> {
+                pendingRestoreUri = null
+                doImportBackup(restoreUri, selection.secret)
+            }
+            BackupSecretSelection.NoAccount -> {
+                pendingRestoreUri = null
+                Toast.makeText(this, "No current account is available", Toast.LENGTH_LONG).show()
+            }
+            is BackupSecretSelection.Unavailable -> {
+                pendingRestoreUri = null
+                Toast.makeText(
+                    this, "Account backup key unavailable: ${selection.reason}", Toast.LENGTH_LONG
+                ).show()
+            }
+        }
     }
 
     private fun promptRestorePasswordAndImport() {
@@ -4484,7 +5372,7 @@ class MainActivity : AppCompatActivity() {
                 ioScope.launch {
                     val secret = derivePasswordBackupSecret(pwd)
                     runOnUiThread {
-                        pendingBackupPhotoSecret = secret
+                        pendingBackupSecret = secret
                         backupFileLauncher.launch("xlink_backup_${System.currentTimeMillis()}.xlinkbak")
                     }
                 }
@@ -4511,74 +5399,49 @@ class MainActivity : AppCompatActivity() {
         return skf.generateSecret(spec).encoded
     }
 
-    private fun buildBackupJson(): String {
-        val contacts = savedContactIds()
-        val jsonContacts = JSONArray()
-        val jsonChats = JSONArray()
-        contacts.forEach { id ->
-            jsonContacts.put(JSONObject().put("id", id).put("name", contactName(id)))
-            val log = prefs.getString("$KEY_CHAT_LOG_PREFIX$id", "")
-            if (!log.isNullOrEmpty()) {
-                jsonChats.put(JSONObject().put("id", id).put("log", log))
-            }
-        }
-        return JSONObject()
-            .put("v", BACKUP_VERSION)
-            .put("ts", System.currentTimeMillis())
-            .put("localId", localId)
-            .put("contacts", jsonContacts)
-            .put("chats", jsonChats)
-            .toString()
-    }
-
-    private fun restoreFromJson(json: String) {
-        val root = JSONObject(json)
-        val contacts = root.getJSONArray("contacts")
+    private fun restoreBackupSnapshot(snapshot: BackupSnapshot) {
         val newIds = mutableSetOf<String>()
+        val newGroupIds = mutableSetOf<String>()
         val edit = prefs.edit()
-        for (i in 0 until contacts.length()) {
-            val c = contacts.getJSONObject(i)
-            val id = c.getString("id")
-            newIds.add(id)
-            edit.putString("$KEY_CONTACT_PREFIX$id", c.getString("name"))
+        snapshot.contacts.forEach { contact ->
+            newIds.add(contact.id)
+            edit.putString("$KEY_CONTACT_PREFIX${contact.id}", contact.name)
         }
         edit.putStringSet(KEY_CONTACT_IDS, savedContactIds() + newIds)
-
-        val chats = root.getJSONArray("chats")
-        for (i in 0 until chats.length()) {
-            val c = chats.getJSONObject(i)
-            val id = c.getString("id")
-            val log = c.getString("log")
-            edit.putString("$KEY_CHAT_LOG_PREFIX$id", log)
-            messageLogs[id] = StringBuilder(log)
+        snapshot.chats.forEach { chat ->
+            edit.putString("$KEY_CHAT_LOG_PREFIX${chat.id}", chat.log)
+            messageLogs[chat.id] = StringBuilder(chat.log)
         }
+        snapshot.groups.forEach { group ->
+            newGroupIds.add(group.id)
+            edit.putString("$KEY_GROUP_NAME_PREFIX${group.id}", group.name)
+            edit.putString("$KEY_GROUP_MEMBERS_PREFIX${group.id}", group.members.joinToString(","))
+            edit.putString("$KEY_GROUP_ADMIN_PREFIX${group.id}", group.adminId)
+            group.log?.let { log ->
+                edit.putString("$KEY_CHAT_LOG_PREFIX${group.id}", log)
+                messageLogs[group.id] = StringBuilder(log)
+            }
+        }
+        edit.putStringSet(KEY_GROUP_IDS, savedGroupIds() + newGroupIds)
         edit.apply()
     }
 
     private fun doExportBackup(uri: android.net.Uri, photoSecret: ByteArray) {
         ioScope.launch {
             try {
-                val plaintext = buildBackupJson().toByteArray(Charsets.UTF_8)
-                val iv = ByteArray(BACKUP_IV_BYTES).also { SecureRandom().nextBytes(it) }
-                val salt = ByteArray(BACKUP_SALT_BYTES).also { SecureRandom().nextBytes(it) }
-                val key = deriveBackupAesKeyV3(photoSecret, salt)
-
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
-                val ciphertext = cipher.doFinal(plaintext)
+                val snapshot = BackupSnapshotCodec.collect(prefs, System.currentTimeMillis())
+                val envelope = backupRepository.encode(snapshot, photoSecret)
 
                 // File format v3: [magic:8][version:1=3][salt:16][iv:12][ciphertext]
                 contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(BACKUP_MAGIC.toByteArray(Charsets.US_ASCII)) // 8 bytes
-                    out.write(BACKUP_VERSION)                               // 1 byte (= 3)
-                    out.write(salt)                                         // 16 bytes
-                    out.write(iv)                                           // 12 bytes
-                    out.write(ciphertext)
+                    out.write(envelope)
                 }
                 runOnUiThread { Toast.makeText(this@MainActivity, "Backup saved", Toast.LENGTH_SHORT).show() }
             } catch (e: Exception) {
                 Log.e(TAG, "Export backup failed: ${e.message}", e)
                 runOnUiThread { Toast.makeText(this@MainActivity, "Backup failed: ${e.message}", Toast.LENGTH_LONG).show() }
+            } finally {
+                photoSecret.fill(0)
             }
         }
     }
@@ -4589,36 +5452,10 @@ class MainActivity : AppCompatActivity() {
                 val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     ?: throw Exception("Cannot open file")
 
-                if (bytes.size < 21) throw Exception("File too small")
-                val magic = String(bytes, 0, 8, Charsets.US_ASCII)
-                if (magic != BACKUP_MAGIC) throw Exception("Not an xlink backup file")
-                val version = bytes[8].toInt() and 0xFF
-
-                val (key, iv, ciphertext) = when (version) {
-                    2 -> {
-                        // v2: [magic:8][version:1][iv:12][ciphertext]
-                        val iv = bytes.copyOfRange(9, 9 + BACKUP_IV_BYTES)
-                        val ciphertext = bytes.copyOfRange(9 + BACKUP_IV_BYTES, bytes.size)
-                        Triple(deriveBackupAesKeyV2(photoSecret), iv, ciphertext)
-                    }
-                    3 -> {
-                        // v3: [magic:8][version:1][salt:16][iv:12][ciphertext]
-                        if (bytes.size < 9 + BACKUP_SALT_BYTES + BACKUP_IV_BYTES) throw Exception("v3 header truncated")
-                        val salt = bytes.copyOfRange(9, 9 + BACKUP_SALT_BYTES)
-                        val ivOffset = 9 + BACKUP_SALT_BYTES
-                        val iv = bytes.copyOfRange(ivOffset, ivOffset + BACKUP_IV_BYTES)
-                        val ciphertext = bytes.copyOfRange(ivOffset + BACKUP_IV_BYTES, bytes.size)
-                        Triple(deriveBackupAesKeyV3(photoSecret, salt), iv, ciphertext)
-                    }
-                    else -> throw Exception("Unsupported backup version $version")
-                }
-
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-                val plaintext = cipher.doFinal(ciphertext) // AEADBadTagException = wrong photo
+                val snapshot = backupRepository.decode(bytes, photoSecret)
 
                 runOnUiThread {
-                    restoreFromJson(plaintext.toString(Charsets.UTF_8))
+                    restoreBackupSnapshot(snapshot)
                     renderContacts()
                     Toast.makeText(this@MainActivity, "Chats restored successfully", Toast.LENGTH_SHORT).show()
                 }
@@ -4627,6 +5464,8 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 Log.e(TAG, "Import backup failed: ${e.message}", e)
                 runOnUiThread { Toast.makeText(this@MainActivity, "Restore failed: ${e.message}", Toast.LENGTH_LONG).show() }
+            } finally {
+                photoSecret.fill(0)
             }
         }
     }
@@ -4635,28 +5474,51 @@ class MainActivity : AppCompatActivity() {
 
     // ─── In-app update ───────────────────────────────────────────────────────
 
-    private data class ReleaseInfo(
-        val tagName: String,
-        val apkUrl: String,
-        val releaseNotes: String
-    )
+    private fun verifiedRelease(discovery: ReleaseDiscovery, allowedChannels: Set<String>): ReleaseInfo {
+        val manifestBytes = UpdateDownloader.fetchBytes(
+            discovery.manifest.url,
+            UpdateDownloader.MAX_MANIFEST_BYTES,
+            setOf("application/json", "application/octet-stream", "text/plain")
+        )
+        require(manifestBytes.size.toLong() == discovery.manifest.size) {
+            "Manifest size differs from GitHub metadata"
+        }
+        val signatureBytes = UpdateDownloader.fetchBytes(
+            discovery.manifestSignature.url,
+            UpdateDownloader.MAX_SIGNATURE_BYTES,
+            setOf("application/octet-stream", "text/plain")
+        )
+        require(signatureBytes.size.toLong() == discovery.manifestSignature.size) {
+            "Manifest signature size differs from GitHub metadata"
+        }
+        val manifest = UpdateManifestVerifier.verifyAndParse(
+            manifestBytes,
+            signatureBytes.toString(Charsets.US_ASCII),
+            BuildConfig.UPDATE_MANIFEST_PUBLIC_KEY_B64,
+            "$GITHUB_OWNER/$GITHUB_REPO",
+            discovery.tagName
+        )
+        val apk = discovery.assets[manifest.apkAsset]
+            ?: error("Signed APK asset is missing from release")
+        require(manifest.channel in allowedChannels) { "Unexpected update channel" }
+        require(manifest.tag.removePrefix("v") == manifest.versionName) { "Manifest tag/version mismatch" }
+        require(discovery.assets.keys == setOf(
+            UPDATE_MANIFEST_ASSET,
+            UPDATE_MANIFEST_SIGNATURE_ASSET,
+            manifest.apkAsset
+        )) { "Release must contain only manifest, signature, and signed APK" }
+        require(apk.size == manifest.apkSize) { "APK size differs from GitHub metadata" }
+        return ReleaseInfo(discovery.tagName, apk.url, discovery.releaseNotes, manifest)
+    }
 
     /** Fetch latest stable release. Returns null if repo not configured. */
     private fun fetchLatestRelease(): ReleaseInfo? {
         if (GITHUB_OWNER.isBlank() || GITHUB_REPO.isBlank()) return null
-        val conn = URL(GITHUB_API).openConnection() as HttpURLConnection
-        return try {
-            conn.apply {
-                requestMethod = "GET"
-                setRequestProperty("Accept", "application/vnd.github.v3+json")
-                setRequestProperty("User-Agent", "XxxLink-UpdateChecker")
-                connectTimeout = 10_000; readTimeout = 10_000
-            }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            parseRelease(org.json.JSONObject(body))
-        } finally {
-            conn.disconnect()
-        }
+        val body = UpdateDownloader.fetchGitHubReleaseJson(GITHUB_API, GITHUB_OWNER, GITHUB_REPO)
+        return verifiedRelease(
+            parseRelease(org.json.JSONObject(body.toString(Charsets.UTF_8)), GITHUB_OWNER, GITHUB_REPO),
+            setOf("stable")
+        )
     }
 
     /**
@@ -4666,167 +5528,198 @@ class MainActivity : AppCompatActivity() {
     private fun fetchLatestPrerelease(): ReleaseInfo? {
         if (GITHUB_OWNER.isBlank() || GITHUB_REPO.isBlank()) return null
         val listUrl = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases?per_page=20"
-        val conn = URL(listUrl).openConnection() as HttpURLConnection
-        return try {
-            conn.apply {
-                requestMethod = "GET"
-                setRequestProperty("Accept", "application/vnd.github.v3+json")
-                setRequestProperty("User-Agent", "XxxLink-UpdateChecker")
-                connectTimeout = 10_000; readTimeout = 10_000
-            }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            val arr = org.json.JSONArray(body)
+        return run {
+            val body = UpdateDownloader.fetchGitHubReleaseJson(listUrl, GITHUB_OWNER, GITHUB_REPO)
+            val arr = org.json.JSONArray(body.toString(Charsets.UTF_8))
             // "Check beta" returns whichever release has the highest semantic
             // version, prerelease or stable. Without including stables, a beta
             // user installed on 1.14.23-beta would never see the 1.15.x stable
             // line via the beta button. The "Check for updates" stable button
             // still uses /releases/latest which excludes prereleases — so the
             // two buttons remain semantically distinct.
-            var best: ReleaseInfo? = null
+            var best: ReleaseDiscovery? = null
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
                 if (obj.optBoolean("draft", false)) continue
-                val candidate = runCatching { parseRelease(obj) }.getOrNull() ?: continue
+                val candidate = runCatching {
+                    parseRelease(obj, GITHUB_OWNER, GITHUB_REPO)
+                }.getOrNull() ?: continue
                 if (best == null || isNewerVersion(candidate.tagName, best.tagName)) {
                     best = candidate
                 }
             }
-            best
-        } finally {
-            conn.disconnect()
+            best?.let { verifiedRelease(it, setOf("stable", "beta")) }
         }
     }
 
-    private fun parseRelease(json: org.json.JSONObject): ReleaseInfo {
-        val tag    = json.getString("tag_name")
-        val notes  = json.optString("body", "").take(300)
-        val assets = json.getJSONArray("assets")
-        var apkUrl = ""
-        for (i in 0 until assets.length()) {
-            val a = assets.getJSONObject(i)
-            if (a.getString("name").endsWith(".apk", ignoreCase = true)) {
-                apkUrl = a.getString("browser_download_url"); break
+    private enum class UpdatePromptChoice { DOWNLOAD, CANCEL }
+
+    private fun checkForUpdates(fromUser: Boolean = true) =
+        startUpdateOperation(UpdateCheckKind.STABLE, fromUser)
+
+    private fun checkForBeta() = startUpdateOperation(UpdateCheckKind.BETA, fromUser = true)
+
+    private fun startUpdateOperation(
+        kind: UpdateCheckKind,
+        fromUser: Boolean,
+        delayMs: Long = 0L
+    ) {
+        // Fail before acquiring an owner or performing any network operation.
+        if (!UpdatePreflight.isEnabled(BuildConfig.UPDATE_MANIFEST_PUBLIC_KEY_B64)) {
+            if (fromUser && activityStarted && !isFinishing && !isDestroyed) {
+                Toast.makeText(this, "Signed updates are not configured", Toast.LENGTH_LONG).show()
             }
-        }
-        if (apkUrl.isBlank()) error("No APK asset in release $tag")
-        return ReleaseInfo(tag, apkUrl, notes)
-    }
-
-    /** Returns true if `latest` version string is newer than `current`. */
-    private fun isNewerVersion(latest: String, current: String): Boolean {
-        // Split on both "." and "-" so "v1.3-beta.1" → [1,3,1] instead of [1,1] (which "3-beta" skips)
-        val normalize = { v: String -> v.trimStart('v').split(Regex("[.\\-]")).mapNotNull { it.toIntOrNull() } }
-        val l = normalize(latest);  val c = normalize(current)
-        for (i in 0 until maxOf(l.size, c.size)) {
-            val lv = l.getOrElse(i) { 0 };  val cv = c.getOrElse(i) { 0 }
-            if (lv > cv) return true
-            if (lv < cv) return false
-        }
-        return false
-    }
-
-    /** Check GitHub for a newer release; show dialog if found. */
-    private fun checkForUpdates(fromUser: Boolean = true) {
-        if (GITHUB_OWNER.isBlank() || GITHUB_REPO.isBlank()) {
-            if (fromUser) Toast.makeText(this,
-                "GitHub repo not configured (GITHUB_OWNER / GITHUB_REPO)", Toast.LENGTH_LONG).show()
             return
         }
-        ioScope.launch {
-            val info = runCatching { fetchLatestRelease() }.getOrElse { e ->
-                if (fromUser) runOnUiThread {
-                    Toast.makeText(this@MainActivity,
-                        "Update check failed: ${e.message}", Toast.LENGTH_SHORT).show()
-                }
-                return@launch
-            } ?: return@launch
-            val current = BuildConfig.VERSION_NAME
-            if (!isNewerVersion(info.tagName, current)) {
-                if (fromUser) runOnUiThread {
-                    Toast.makeText(this@MainActivity,
-                        "Up to date (v$current)", Toast.LENGTH_SHORT).show()
-                }
-                return@launch
-            }
-            runOnUiThread { showUpdateDialog(info, current) }
-        }
-    }
+        if (GITHUB_OWNER.isBlank() || GITHUB_REPO.isBlank()) return
 
-    /** Check GitHub for a newer prerelease (beta); show dialog if found. */
-    private fun checkForBeta() {
-        if (GITHUB_OWNER.isBlank() || GITHUB_REPO.isBlank()) {
-            Toast.makeText(this,
-                "GitHub repo not configured (GITHUB_OWNER / GITHUB_REPO)", Toast.LENGTH_LONG).show()
+        val owner = Any()
+        if (!updateJobGate.tryAcquire(owner, kind)) {
+            if (fromUser && activityStarted && !isFinishing && !isDestroyed) {
+                Toast.makeText(this, "An update check is already running", Toast.LENGTH_SHORT).show()
+            }
             return
         }
-        ioScope.launch {
-            val info = runCatching { fetchLatestPrerelease() }.getOrElse { e ->
-                runOnUiThread {
-                    Toast.makeText(this@MainActivity,
-                        "Beta check failed: ${e.message}", Toast.LENGTH_SHORT).show()
-                }
-                return@launch
-            }
-            if (info == null) {
-                runOnUiThread {
-                    Toast.makeText(this@MainActivity,
-                        "No beta releases found", Toast.LENGTH_SHORT).show()
-                }
-                return@launch
-            }
-            val current = BuildConfig.VERSION_NAME
-            if (!isNewerVersion(info.tagName, current)) {
-                runOnUiThread {
-                    Toast.makeText(this@MainActivity,
-                        "Already on latest beta or newer (v$current)", Toast.LENGTH_SHORT).show()
-                }
-                return@launch
-            }
-            runOnUiThread { showBetaDialog(info, current) }
-        }
-    }
 
-    private fun showBetaDialog(info: ReleaseInfo, current: String) {
-        val msg = "Beta: ${info.tagName}  /  Current: v$current" +
-            if (info.releaseNotes.isNotBlank()) "\n\n${info.releaseNotes}" else ""
-        AlertDialog.Builder(this)
-            .setTitle("Beta update available")
-            .setMessage(msg)
-            .setPositiveButton("Download & Install") { _, _ -> downloadAndInstall(info) }
-            .setNegativeButton("Later", null)
-            .show()
-    }
+        val job = ioScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (delayMs > 0) delay(delayMs)
+                ensureActive()
+                val info = when (kind) {
+                    UpdateCheckKind.STABLE, UpdateCheckKind.AUTO -> fetchLatestRelease()
+                    UpdateCheckKind.BETA -> fetchLatestPrerelease()
+                }
+                ensureActive()
+                val current = BuildConfig.VERSION_NAME
+                if (info == null || !isNewerVersion(info.tagName, current)) {
+                    if (fromUser) showUpdaterToast(
+                        owner,
+                        if (kind == UpdateCheckKind.BETA) "Already on latest beta or newer (v$current)"
+                        else "Up to date (v$current)"
+                    )
+                    return@launch
+                }
+                check(updateJobGate.transition(owner, UpdateOperationPhase.OFFERED))
+                val choice = withContext(Dispatchers.Main) {
+                    awaitUpdatePrompt(owner, info, current, kind == UpdateCheckKind.BETA)
+                }
+                ensureActive()
+                if (choice != UpdatePromptChoice.DOWNLOAD) return@launch
+                if (!withContext(Dispatchers.Main) { awaitInstallPermission(owner) }) return@launch
+                ensureActive()
+                check(updateJobGate.transition(owner, UpdateOperationPhase.DOWNLOADING))
 
-    private fun showUpdateDialog(info: ReleaseInfo, current: String) {
-        val msg = "New: ${info.tagName}  /  Current: v$current" +
-            if (info.releaseNotes.isNotBlank()) "\n\n${info.releaseNotes}" else ""
-        AlertDialog.Builder(this)
-            .setTitle("Update available")
-            .setMessage(msg)
-            .setPositiveButton("Download & Install") { _, _ -> downloadAndInstall(info) }
-            .setNegativeButton("Later", null)
-            .show()
-    }
-
-    private fun downloadAndInstall(info: ReleaseInfo) {
-        // Check install-unknown-apps permission (API 26+)
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            if (!packageManager.canRequestPackageInstalls()) {
-                AlertDialog.Builder(this)
-                    .setTitle("Permission required")
-                    .setMessage("Allow installing apps from unknown sources to apply updates.")
-                    .setPositiveButton("Open settings") { _, _ ->
-                        val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                            Uri.parse("package:$packageName"))
-                        startActivity(intent)
+                val operationJob = currentCoroutineContext()[Job] ?: error("Missing updater job")
+                val progress = withContext(Dispatchers.Main) {
+                    showUpdateProgress(owner, info, operationJob)
+                } ?: return@launch
+                val dir = File(filesDir, "updates").also { it.mkdirs() }
+                val dest = File(dir, "update_${info.manifest.versionCode}.apk")
+                UpdateDownloader.downloadVerified(
+                    apkUrl = info.apkUrl,
+                    dest = dest,
+                    expectedSize = info.manifest.apkSize,
+                    expectedSha256 = info.manifest.apkSha256,
+                    isCancelled = { !operationJob.isActive || !updateJobGate.isOwner(owner) }
+                ) progress@{ percent ->
+                    runOnUiThread {
+                        if (!operationJob.isActive || !updaterUiAllowed(owner)) return@runOnUiThread
+                        progress.isIndeterminate = false
+                        progress.max = 100
+                        progress.progress = percent
+                        updateProgressDialog?.setTitle("Downloading ${info.tagName}… $percent%")
                     }
-                    .setNegativeButton("Cancel", null)
-                    .show()
-                return
+                }
+                ensureActive()
+                UpdateApkVerifier(this@MainActivity).verify(dest, info.manifest)
+                ensureActive()
+                check(updateJobGate.transition(owner, UpdateOperationPhase.HANDOFF))
+                withContext(Dispatchers.Main) {
+                    if (!updaterUiAllowed(owner) || !operationJob.isActive) return@withContext
+                    updateProgressDialog?.dismiss()
+                    updateProgressDialog = null
+                    triggerInstall(dest)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.e(TAG, "Update operation failed: ${error.message}", error)
+                if (fromUser) showUpdaterToast(owner, "Update failed: ${error.message}")
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main) { dismissUpdaterDialogs(owner) }
+                if (updateJobGate.release(owner) && updateJob === currentCoroutineContext()[Job]) {
+                    updateJob = null
+                }
             }
         }
+        updateJob = job
+        job.start()
+    }
 
-        // Build progress dialog
+    private suspend fun awaitUpdatePrompt(
+        owner: Any,
+        info: ReleaseInfo,
+        current: String,
+        beta: Boolean
+    ): UpdatePromptChoice = suspendCancellableCoroutine { continuation ->
+        if (!updaterUiAllowed(owner)) {
+            continuation.resume(UpdatePromptChoice.CANCEL)
+            return@suspendCancellableCoroutine
+        }
+        val decided = java.util.concurrent.atomic.AtomicBoolean(false)
+        val finish: (UpdatePromptChoice) -> Unit = { choice ->
+            val safeChoice = if (updaterUiAllowed(owner)) choice else UpdatePromptChoice.CANCEL
+            if (decided.compareAndSet(false, true) && continuation.isActive) continuation.resume(safeChoice)
+        }
+        val message = "${if (beta) "Beta" else "New"}: ${info.tagName}  /  Current: v$current" +
+            if (info.releaseNotes.isNotBlank()) "\n\n${info.releaseNotes}" else ""
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (beta) "Beta update available" else "Update available")
+            .setMessage(message)
+            .setPositiveButton("Download & Install") { _, _ -> finish(UpdatePromptChoice.DOWNLOAD) }
+            .setNegativeButton("Later") { _, _ -> finish(UpdatePromptChoice.CANCEL) }
+            .setOnCancelListener { finish(UpdatePromptChoice.CANCEL) }
+            .create()
+        dialog.setOnDismissListener { finish(UpdatePromptChoice.CANCEL) }
+        updateUiOwner = owner
+        updatePromptDialog = dialog
+        continuation.invokeOnCancellation { runOnUiThread { if (updateUiOwner === owner) dialog.dismiss() } }
+        dialog.show()
+    }
+
+    private suspend fun awaitInstallPermission(owner: Any): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) return true
+        return suspendCancellableCoroutine { continuation ->
+            if (!updaterUiAllowed(owner)) {
+                continuation.resume(false)
+                return@suspendCancellableCoroutine
+            }
+            val decided = java.util.concurrent.atomic.AtomicBoolean(false)
+            val finish: (Boolean) -> Unit = { result ->
+                if (decided.compareAndSet(false, true) && continuation.isActive) continuation.resume(result)
+            }
+            val dialog = AlertDialog.Builder(this)
+                .setTitle("Permission required")
+                .setMessage("Allow installing apps from unknown sources, then check for updates again.")
+                .setPositiveButton("Open settings") { _, _ ->
+                    if (updaterUiAllowed(owner)) {
+                        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                    }
+                    finish(false)
+                }
+                .setNegativeButton("Cancel") { _, _ -> finish(false) }
+                .setOnCancelListener { finish(false) }
+                .create()
+            dialog.setOnDismissListener { finish(false) }
+            updateUiOwner = owner
+            updatePromptDialog = dialog
+            continuation.invokeOnCancellation { runOnUiThread { if (updateUiOwner === owner) dialog.dismiss() } }
+            dialog.show()
+        }
+    }
+
+    private fun showUpdateProgress(owner: Any, info: ReleaseInfo, job: Job): ProgressBar? {
+        if (!updaterUiAllowed(owner) || !job.isActive) return null
         val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             isIndeterminate = true
             setPadding(60, 20, 60, 0)
@@ -4837,101 +5730,36 @@ class MainActivity : AppCompatActivity() {
             .setCancelable(false)
             .setNegativeButton("Cancel", null)
             .create()
+        updateUiOwner = owner
+        updateProgressDialog = dialog
         dialog.show()
-
-        val job = ioScope.launch {
-            try {
-                val dir = (getExternalFilesDir(null)?.let { File(it, "updates") }
-                    ?: File(filesDir, "updates")).also { it.mkdirs() }
-                val dest = File(dir, "update_${info.tagName}.apk")
-
-                downloadApk(info.apkUrl, dest, isCancelled = { !isActive }) { pct ->
-                    runOnUiThread {
-                        if (pct >= 0) {
-                            progress.isIndeterminate = false
-                            progress.max = 100
-                            progress.progress = pct
-                            dialog.setTitle("Downloading ${info.tagName}… $pct%")
-                        }
-                    }
-                }
-
-                if (!isActive) return@launch
-                runOnUiThread {
-                    dialog.dismiss()
-                    triggerInstall(dest)
-                }
-            } catch (e: CancellationException) {
-                runOnUiThread { dialog.dismiss() }
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Update download failed: ${e.message}", e)
-                runOnUiThread {
-                    dialog.dismiss()
-                    Toast.makeText(this@MainActivity,
-                        "Download failed: ${e.message}", Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-        // Cancel button must actually cancel the download. Previously it just
-        // dismissed the dialog while the launch coroutine kept running and
-        // then triggered the installer after the user said "Cancel".
         dialog.setButton(AlertDialog.BUTTON_NEGATIVE, "Cancel") { _, _ ->
-            job.cancel()
-            dialog.dismiss()
-            Toast.makeText(this, "Update cancelled", Toast.LENGTH_SHORT).show()
+            if (updaterUiAllowed(owner)) job.cancel()
+        }
+        return progress
+    }
+
+    private suspend fun showUpdaterToast(owner: Any, message: String) = withContext(Dispatchers.Main) {
+        if (updaterUiAllowed(owner) && currentCoroutineContext().isActive) {
+            Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
         }
     }
 
-    /**
-     * Downloads [apkUrl] to [dest], following HTTP redirects manually.
-     * [onProgress] called with 0-100 when Content-Length is known, -1 otherwise.
-     */
-    private fun downloadApk(
-        apkUrl: String,
-        dest: File,
-        isCancelled: () -> Boolean = { false },
-        onProgress: (Int) -> Unit
-    ) {
-        var targetUrl = apkUrl
-        repeat(8) { // max redirects
-            val conn = URL(targetUrl).openConnection() as HttpURLConnection
-            try {
-                conn.instanceFollowRedirects = false
-                conn.connectTimeout = 15_000
-                conn.readTimeout    = 60_000
-                conn.connect()
-                val code = conn.responseCode
-                if (code in 301..308) {
-                    targetUrl = conn.getHeaderField("Location")
-                        ?: error("Redirect with no Location header")
-                    return@repeat
-                }
-                val total = conn.contentLengthLong
-                conn.inputStream.use { input ->
-                    dest.outputStream().use { output ->
-                        var downloaded = 0L
-                        val buf = ByteArray(16_384)
-                        var n: Int
-                        while (input.read(buf).also { n = it } != -1) {
-                            // Honour cancellation — long downloads must
-                            // terminate when the user hits Cancel.
-                            if (isCancelled()) {
-                                dest.delete()
-                                throw CancellationException("Download cancelled")
-                            }
-                            output.write(buf, 0, n)
-                            downloaded += n
-                            onProgress(if (total > 0) ((downloaded * 100) / total).toInt() else -1)
-                        }
-                    }
-                }
-                return // success
-            } finally {
-                runCatching { conn.disconnect() }
-            }
-        }
-        error("Too many redirects for $apkUrl")
+    private fun updaterUiAllowed(owner: Any): Boolean =
+        updateJobGate.isOwner(owner) && activityStarted && !isFinishing && !isDestroyed
+
+    private fun cancelUpdateOperation() {
+        updateJob?.cancel()
+        dismissUpdaterDialogs(updateUiOwner)
+    }
+
+    private fun dismissUpdaterDialogs(owner: Any?) {
+        if (owner == null || updateUiOwner !== owner) return
+        updatePromptDialog?.dismiss()
+        updateProgressDialog?.dismiss()
+        updatePromptDialog = null
+        updateProgressDialog = null
+        updateUiOwner = null
     }
 
     private fun triggerInstall(apkFile: File) {
@@ -4949,6 +5777,8 @@ class MainActivity : AppCompatActivity() {
     // ─── Photo Transfer ───────────────────────────────────────────────────────
 
     private suspend fun prepareAndSendPhoto(uri: android.net.Uri) {
+        if (!identityReadyForSend()) return
+        val lease = captureIdentityLease() ?: return
         Log.d(TAG, "XLINK_PHOTO prepareAndSendPhoto start uri=$uri remoteId='$remoteId'")
         val chatId = remoteId.takeIf { it.isNotBlank() } ?: run {
             Log.w(TAG, "XLINK_PHOTO abort: no active chat")
@@ -4980,6 +5810,7 @@ class MainActivity : AppCompatActivity() {
             db?.collection("users")?.document(chatId)?.get()?.await()
                 ?.getString("messagePublicKey")
         }.getOrNull()
+        if (!identityLeaseIsValid(lease)) return
 
         if (recipientKeyB64.isNullOrBlank()) {
             Log.w(TAG, "XLINK_PHOTO abort: no messagePublicKey for chatId=$chatId")
@@ -5022,18 +5853,24 @@ class MainActivity : AppCompatActivity() {
             encrypted.copyOfRange(i, minOf(i + chunkSize, encrypted.size))
         }
 
-        if (photoTransferPc != null || photoTransferDc != null) {
-            Log.w(TAG, "XLINK_PHOTO clearing stale photo peer before starting a new transfer")
-            cleanupPhotoTransfer()
-        }
-
         val transferId = "$localId-photo-${System.currentTimeMillis()}"
-        outgoingPhotoTransferId = transferId
-        outgoingPhotoChatId = chatId
-        outgoingPhotoCompletionHandled = false
+        val transferOwner = IdentityOperationOwner(lease, transferId)
+        val ownsTransfer = withContext(Dispatchers.Main) {
+            if (!identityLeaseIsValid(lease)) return@withContext false
+            if (photoTransferPc != null || photoTransferDc != null) {
+                Log.w(TAG, "XLINK_PHOTO clearing stale photo peer before starting a new transfer")
+                cleanupPhotoTransfer()
+            }
+            outgoingPhotoTransferId = transferId
+            outgoingPhotoChatId = chatId
+            outgoingPhotoCompletionHandled = false
+            true
+        }
+        if (!ownsTransfer) return
 
         // Save photo locally for sender's chat view. Render as PENDING — the
         // bubble is rewritten to [PHOTO:..] on success or [PHOTO_FAILED:..] on abort.
+        if (!identityLeaseIsValid(lease)) return
         val senderPhotoDir = File(filesDir, "photos/$chatId").also { it.mkdirs() }
         val senderPhotoFile = File(senderPhotoDir, "$transferId.jpg")
         senderPhotoFile.writeBytes(photoBytes)
@@ -5048,77 +5885,146 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val setupOk = withContext(Dispatchers.Main) { setupPhotoTransferPc(chatId) }
+        val setupOk = setupPhotoTransferPc(transferOwner)
         if (!setupOk) {
             runOnUiThread { rewriteChatLogPhotoEntry(chatId, transferId, success = false) }
             return
         }
         android.os.Handler(mainLooper).postDelayed({
+            if (!ownerIsValid(transferOwner, outgoingPhotoTransferId)) return@postDelayed
             photoTransferPc?.createOffer(object : SdpObserverAdapter() {
                 override fun onCreateSuccess(desc: SessionDescription?) {
+                    if (!ownerIsValid(transferOwner, outgoingPhotoTransferId)) return
                     if (desc == null) return
                     photoTransferPc?.setLocalDescription(object : SdpObserverAdapter() {
                         override fun onSetSuccess() {
+                            if (!ownerIsValid(transferOwner, outgoingPhotoTransferId)) return
                             Log.d(TAG, "XLINK_PHOTO writing transfer doc tid=$transferId offerLen=${desc.description.length}")
                             firestore.collection("transfers").document(transferId).set(
-                                mapOf(
-                                    "transferId" to transferId,
-                                    "senderId" to localId,
-                                    "receiverId" to chatId,
-                                    "offer" to desc.description,
-                                    "state" to "pending",
-                                    "createdAt" to System.currentTimeMillis()
+                                SignalingDocuments.photoTransferOffer(
+                                    transferId = transferId,
+                                    senderId = localId,
+                                    receiverId = chatId,
+                                    offer = desc.description,
+                                    createdAt = com.google.firebase.firestore.FieldValue.serverTimestamp()
                                 )
                             )
                                 .addOnSuccessListener {
+                                    if (!ownerIsValid(transferOwner, outgoingPhotoTransferId)) return@addOnSuccessListener
                                     Log.d(TAG, "XLINK_PHOTO transfer doc write OK tid=$transferId")
-                                    listenPhotoTransferAnswer(transferId, chatId, chunks, encKeyB64, ivB64)
+                                    listenPhotoTransferAnswer(transferId, chatId, chunks, encKeyB64, ivB64, transferOwner)
                                 }
                                 .addOnFailureListener { e ->
+                                    if (!ownerIsValid(transferOwner, outgoingPhotoTransferId)) return@addOnFailureListener
                                     Log.w(TAG, "XLINK_PHOTO transfer offer write failed: ${e.message}")
                                     runOnUiThread {
                                         Toast.makeText(this@MainActivity, "Photo transfer setup failed", Toast.LENGTH_SHORT).show()
                                     }
-                                    cleanupPhotoTransfer()
+                                    cleanupPhotoTransfer(transferOwner)
                                 }
                         }
                         override fun onSetFailure(error: String?) {
+                            if (!ownerIsValid(transferOwner, outgoingPhotoTransferId)) return
                             runOnUiThread { Toast.makeText(this@MainActivity, "Photo transfer setup failed: $error", Toast.LENGTH_SHORT).show() }
-                            cleanupPhotoTransfer()
+                            cleanupPhotoTransfer(transferOwner)
                         }
                     }, desc)
                 }
                 override fun onCreateFailure(error: String?) {
+                    if (!ownerIsValid(transferOwner, outgoingPhotoTransferId)) return
                     runOnUiThread { Toast.makeText(this@MainActivity, "Photo offer failed: $error", Toast.LENGTH_SHORT).show() }
                 }
             }, MediaConstraints())
         }, 200)
     }
 
-    private fun setupPhotoTransferPc(chatId: String): Boolean {
+    private suspend fun setupPhotoTransferPc(owner: IdentityOperationOwner): Boolean {
+        val turnResult = turnCredentialProvider.acquire(owner.lease.generation)
+        if (!ownerIsValid(owner, outgoingPhotoTransferId)) return false
+        return withContext(Dispatchers.Main) {
+            if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@withContext false
+            showRelayOutcomeIfUnavailable(turnResult)
+            setupPhotoTransferPcWithIce(owner, turnResult)
+        }
+    }
+
+    private fun setupPhotoTransferPcWithIce(
+        owner: IdentityOperationOwner,
+        turnResult: TurnCredentialResult
+    ): Boolean {
+        val transferId = outgoingPhotoTransferId ?: return false
+        val pc = installPhotoTransferPeer(transferId, owner, turnResult, offerer = true) ?: return false
+        val dcInit = DataChannel.Init().apply { ordered = true }
+        photoTransferDc = pc.createDataChannel("photo", dcInit) ?: run {
+            Log.e(TAG, "createDataChannel(photo) returned null")
+            runOnUiThread { Toast.makeText(this, "Photo channel setup failed", Toast.LENGTH_SHORT).show() }
+            cleanupPhotoTransfer()
+            return false
+        }
+        return true
+    }
+
+    private fun installPhotoTransferPeer(
+        transferId: String,
+        owner: IdentityOperationOwner,
+        turnResult: TurnCredentialResult,
+        offerer: Boolean
+    ): PeerConnection? {
+        val document = db?.collection("transfers")?.document(transferId) ?: return null
+        var attachedPeer: PeerConnection? = null
         val observer = object : PeerConnection.Observer {
             override fun onDataChannel(dc: DataChannel) {
+                if (!ownerIsValid(owner, outgoingPhotoTransferId)) {
+                    dc.close()
+                    return
+                }
                 photoTransferDc = dc
-                setupPhotoReceiveChannel(dc)
+                setupPhotoReceiveChannel(dc, owner)
             }
             override fun onIceCandidate(cand: IceCandidate) {
-                val tid = outgoingPhotoTransferId ?: return
-                db?.collection("transfers")?.document(tid)
-                    ?.collection("candidates")
-                    ?.add(mapOf(
-                        "sender" to localId,
-                        "sdpMid" to cand.sdpMid,
-                        "sdpMLineIndex" to cand.sdpMLineIndex,
-                        "candidate" to cand.sdp
+                if (!ownerIsValid(owner, outgoingPhotoTransferId)) return
+                if (photoIceRenewal?.usesCompleteSdp == true) return
+                document.collection("candidates")
+                    .add(SignalingDocuments.photoCandidate(
+                        sender = localId,
+                        sdpMid = cand.sdpMid,
+                        sdpMLineIndex = cand.sdpMLineIndex,
+                        candidate = cand.sdp
                     ))
-                    ?.addOnFailureListener { e -> Log.w(TAG, "photo candidate write failed: ${e.message}") }
+                    .addOnFailureListener { e -> Log.w(TAG, "photo candidate write failed: ${e.message}") }
             }
             override fun onConnectionChange(state: PeerConnection.PeerConnectionState?) {
-                if (state == PeerConnection.PeerConnectionState.FAILED ||
-                    state == PeerConnection.PeerConnectionState.CLOSED) {
-                    runOnUiThread {
-                        Toast.makeText(this@MainActivity, "Photo transfer connection lost", Toast.LENGTH_SHORT).show()
-                        cleanupPhotoTransfer()
+                runOnUiThread {
+                    val peer = attachedPeer ?: return@runOnUiThread
+                    if (photoTransferPc !== peer || !ownerIsValid(owner, outgoingPhotoTransferId)) return@runOnUiThread
+                    when (state) {
+                        PeerConnection.PeerConnectionState.CONNECTED -> {
+                            photoRecoveryJob?.cancel()
+                            photoRecoveryJob = null
+                            if (photoIceRenewal == null) {
+                                photoIceRenewal = PeerIceRenewal(
+                                    ioScope, peer, document, "accepted", offerer, turnCredentialProvider,
+                                    owner.lease.generation, turnResult,
+                                    isCurrent = { photoTransferPc === peer && ownerIsValid(owner, outgoingPhotoTransferId) },
+                                    configuration = { result -> peerIceConfig(result) }
+                                )
+                            }
+                        }
+                        PeerConnection.PeerConnectionState.FAILED,
+                        PeerConnection.PeerConnectionState.CLOSED -> {
+                            if (state == PeerConnection.PeerConnectionState.FAILED &&
+                                photoIceRenewal?.usesCompleteSdp == true
+                            ) {
+                                if (photoRecoveryJob?.isActive == true) return@runOnUiThread
+                                photoRecoveryJob = ioScope.launch(Dispatchers.Main) {
+                                    delay(25_000L)
+                                    if (photoTransferPc === peer && ownerIsValid(owner, outgoingPhotoTransferId) &&
+                                        peer.connectionState() != PeerConnection.PeerConnectionState.CONNECTED
+                                    ) finishFailedPhotoConnection(owner)
+                                }
+                            } else finishFailedPhotoConnection(owner)
+                        }
+                        else -> Unit
                     }
                 }
             }
@@ -5132,21 +6038,25 @@ class MainActivity : AppCompatActivity() {
             override fun onAddTrack(p0: RtpReceiver?, p1: Array<out MediaStream>?) {}
             override fun onRenegotiationNeeded() {}
         }
-        photoTransferPc = createPhotoPeerConnection("setupPhotoTransferPc", observer) ?: run {
-            Log.e(TAG, "setupPhotoTransferPc: createPeerConnection returned null")
+        val pc = createPhotoPeerConnection("installPhotoTransferPeer", observer, turnResult) ?: run {
             runOnUiThread { Toast.makeText(this, "Photo connection setup failed", Toast.LENGTH_SHORT).show() }
-            return false
+            return null
         }
+        attachedPeer = pc
+        photoTransferPc = pc
+        return pc
+    }
 
-        val dcInit = DataChannel.Init().apply { ordered = true }
-        val safePc = photoTransferPc ?: return false  // already null-guarded above, but avoid !!
-        photoTransferDc = safePc.createDataChannel("photo", dcInit) ?: run {
-            Log.e(TAG, "setupPhotoTransferPc: createDataChannel(photo) returned null")
-            runOnUiThread { Toast.makeText(this, "Photo channel setup failed", Toast.LENGTH_SHORT).show() }
-            cleanupPhotoTransfer()
-            return false
-        }
-        return true
+    private fun finishFailedPhotoConnection(owner: IdentityOperationOwner) {
+        Toast.makeText(this, "Photo transfer connection lost", Toast.LENGTH_SHORT).show()
+        cleanupPhotoTransfer(owner)
+    }
+
+    private fun closePhotoIceRenewal() {
+        photoRecoveryJob?.cancel()
+        photoRecoveryJob = null
+        photoIceRenewal?.close()
+        photoIceRenewal = null
     }
 
     private fun listenPhotoTransferAnswer(
@@ -5154,7 +6064,8 @@ class MainActivity : AppCompatActivity() {
         chatId: String,
         chunks: List<ByteArray>,
         encKeyB64: String,
-        ivB64: String
+        ivB64: String,
+        owner: IdentityOperationOwner
     ) {
         val firestore = db ?: return
         // Sender-side answer timeout: if the receiver never moves the doc out
@@ -5165,20 +6076,24 @@ class MainActivity : AppCompatActivity() {
         // same peer is rejected as busy.
         val timeoutHandler = android.os.Handler(mainLooper)
         val timeoutTask = Runnable {
+            if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@Runnable
             if (outgoingPhotoTransferId != transferId) return@Runnable
             Log.w(TAG, "XLINK_PHOTO answer timeout tid=$transferId — no reply within ${PHOTO_ANSWER_TIMEOUT_MS}ms")
             firestore.collection("transfers").document(transferId)
                 .update("state", "expired")
                 .addOnFailureListener { e -> Log.w(TAG, "XLINK_PHOTO expired write failed: ${e.message}") }
             runOnUiThread {
+                if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@runOnUiThread
                 Toast.makeText(this, "Photo not delivered (recipient offline)", Toast.LENGTH_SHORT).show()
                 rewriteChatLogPhotoEntry(chatId, transferId, success = false)
             }
-            cleanupPhotoTransfer()
+            cleanupPhotoTransfer(owner)
         }
         timeoutHandler.postDelayed(timeoutTask, PHOTO_ANSWER_TIMEOUT_MS)
+        var initialAnswerSetOrPending = false
         val listener = firestore.collection("transfers").document(transferId)
             .addSnapshotListener { snap, error ->
+                if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@addSnapshotListener
                 if (error != null) {
                     Log.w(TAG, "photo transfer answer listener failed: ${error.message}")
                     return@addSnapshotListener
@@ -5188,43 +6103,53 @@ class MainActivity : AppCompatActivity() {
                     "rejected" -> {
                         timeoutHandler.removeCallbacks(timeoutTask)
                         runOnUiThread {
+                            if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@runOnUiThread
                             Toast.makeText(this, "Recipient declined the photo", Toast.LENGTH_SHORT).show()
                             rewriteChatLogPhotoEntry(chatId, transferId, success = false)
                         }
-                        cleanupPhotoTransfer()
+                        cleanupPhotoTransfer(owner)
                         return@addSnapshotListener
                     }
                     "rejected_busy" -> {
                         timeoutHandler.removeCallbacks(timeoutTask)
                         runOnUiThread {
+                            if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@runOnUiThread
                             Toast.makeText(this, "Recipient is busy with another transfer", Toast.LENGTH_SHORT).show()
                             rewriteChatLogPhotoEntry(chatId, transferId, success = false)
                         }
-                        cleanupPhotoTransfer()
+                        cleanupPhotoTransfer(owner)
                         return@addSnapshotListener
                     }
                     "expired", "failed" -> {
                         timeoutHandler.removeCallbacks(timeoutTask)
                         runOnUiThread {
+                            if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@runOnUiThread
                             Toast.makeText(this, "Photo transfer was aborted", Toast.LENGTH_SHORT).show()
                             rewriteChatLogPhotoEntry(chatId, transferId, success = false)
                         }
-                        cleanupPhotoTransfer()
+                        cleanupPhotoTransfer(owner)
                         return@addSnapshotListener
                     }
                     "accepted" -> { timeoutHandler.removeCallbacks(timeoutTask) }
                     else -> return@addSnapshotListener
                 }
                 val answer = snap.getString("answer") ?: return@addSnapshotListener
-                if (photoTransferPc == null) return@addSnapshotListener
+                val peer = photoTransferPc ?: return@addSnapshotListener
+                if (initialAnswerSetOrPending) return@addSnapshotListener
+                initialAnswerSetOrPending = true
 
-                photoTransferPc?.setRemoteDescription(object : SdpObserverAdapter() {
+                peer.setRemoteDescription(object : SdpObserverAdapter() {
                     override fun onSetSuccess() {
-                        listenPhotoTransferCandidates(transferId)
-                        waitForPhotoChannelAndSend(transferId, chatId, chunks, encKeyB64, ivB64)
+                        if (photoTransferPc !== peer || !ownerIsValid(owner, outgoingPhotoTransferId)) return
+                        listenPhotoTransferCandidates(transferId, owner)
+                        waitForPhotoChannelAndSend(transferId, chatId, chunks, encKeyB64, ivB64, owner)
                     }
                     override fun onSetFailure(error: String?) {
-                        runOnUiThread { Toast.makeText(this@MainActivity, "Photo answer rejected: $error", Toast.LENGTH_SHORT).show() }
+                        runOnUiThread {
+                            if (photoTransferPc !== peer || !ownerIsValid(owner, outgoingPhotoTransferId)) return@runOnUiThread
+                            initialAnswerSetOrPending = false
+                            Toast.makeText(this@MainActivity, "Photo answer rejected: $error", Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }, SessionDescription(SessionDescription.Type.ANSWER, answer))
             }
@@ -5232,18 +6157,22 @@ class MainActivity : AppCompatActivity() {
         photoTransferListeners.add(listener)
     }
 
-    private fun listenPhotoTransferCandidates(transferId: String) {
+    private fun listenPhotoTransferCandidates(transferId: String, owner: IdentityOperationOwner) {
         val firestore = db ?: return
         // Both sides exclude their OWN candidates and add only the REMOTE peer's.
         val excludeSender = localId
         val listener = firestore.collection("transfers").document(transferId)
             .collection("candidates")
             .addSnapshotListener { snap, error ->
+                if (!ownerIsValid(owner, outgoingPhotoTransferId) ||
+                    photoIceRenewal?.usesCompleteSdp == true
+                ) return@addSnapshotListener
                 if (error != null) {
                     Log.w(TAG, "photo candidates listener failed: ${error.message}")
                     return@addSnapshotListener
                 }
                 snap?.documentChanges?.forEach { change ->
+                    if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@forEach
                     if (change.type == com.google.firebase.firestore.DocumentChange.Type.ADDED) {
                         val doc = change.document
                         if (doc.getString("sender") == excludeSender) return@forEach
@@ -5252,7 +6181,9 @@ class MainActivity : AppCompatActivity() {
                             doc.getLong("sdpMLineIndex")?.toInt() ?: return@forEach,
                             doc.getString("candidate") ?: return@forEach
                         )
-                        photoTransferPc?.addIceCandidate(cand)
+                        if (ownerIsValid(owner, outgoingPhotoTransferId)) {
+                            photoTransferPc?.addIceCandidate(cand)
+                        }
                     }
                 }
             }
@@ -5264,16 +6195,18 @@ class MainActivity : AppCompatActivity() {
         chatId: String,
         chunks: List<ByteArray>,
         encKeyB64: String,
-        ivB64: String
+        ivB64: String,
+        owner: IdentityOperationOwner
     ) {
         val dc = photoTransferDc ?: return
         val startTime = System.currentTimeMillis()
 
         fun tryOpen() {
+            if (!ownerIsValid(owner, outgoingPhotoTransferId)) return
             if (dc.state() == DataChannel.State.OPEN) {
                 if (!photoSendInProgress) {
                     photoSendInProgress = true
-                    sendPhotoOverChannel(dc, transferId, chatId, chunks, encKeyB64, ivB64)
+                    sendPhotoOverChannel(dc, transferId, chatId, chunks, encKeyB64, ivB64, owner)
                 }
                 return
             }
@@ -5287,41 +6220,59 @@ class MainActivity : AppCompatActivity() {
 
         dc.registerObserver(object : DataChannel.Observer {
             override fun onStateChange() {
+                if (!ownerIsValid(owner, outgoingPhotoTransferId)) return
                 if (dc.state() == DataChannel.State.OPEN) {
                     runOnUiThread {
                         if (!photoSendInProgress) {
                             photoSendInProgress = true
-                            sendPhotoOverChannel(dc, transferId, chatId, chunks, encKeyB64, ivB64)
+                            sendPhotoOverChannel(dc, transferId, chatId, chunks, encKeyB64, ivB64, owner)
                         }
                     }
                 }
             }
             override fun onMessage(buffer: DataChannel.Buffer) {
+                if (!ownerIsValid(owner, outgoingPhotoTransferId)) return
+                if (buffer.data.remaining() > PhotoPacketCodec.MAX_PACKET_BYTES) {
+                    Log.w(TAG, "Oversized photo packet rejected: ${buffer.data.remaining()} bytes")
+                    return
+                }
                 val bytes = ByteArray(buffer.data.remaining()).also { buffer.data.get(it) }
                 val packet = bytes.toString(Charsets.UTF_8)
-                runOnUiThread { handleOutgoingPhotoControlPacket(packet, transferId, chatId) }
+                runOnUiThread {
+                    if (ownerIsValid(owner, outgoingPhotoTransferId)) {
+                        handleOutgoingPhotoControlPacket(packet, transferId, chatId, owner)
+                    }
+                }
             }
             override fun onBufferedAmountChange(p0: Long) {}
         })
         android.os.Handler(mainLooper).postDelayed({ tryOpen() }, 1000)
     }
 
-    private fun handleOutgoingPhotoControlPacket(packet: String, transferId: String, chatId: String) {
+    private fun handleOutgoingPhotoControlPacket(
+        packet: String,
+        transferId: String,
+        chatId: String,
+        owner: IdentityOperationOwner
+    ) {
+        if (!ownerIsValid(owner, outgoingPhotoTransferId)) return
         when {
-            packet == "PHO_ACK|$transferId" -> {
+            PhotoPacketCodec.isAckFor(packet, transferId) -> {
                 completeOutgoingPhotoTransfer(
                     chatId = chatId,
                     transferId = transferId,
                     success = true,
-                    toast = "Photo received"
+                    toast = "Photo received",
+                    owner = owner
                 )
             }
-            packet.startsWith("PHO_NACK|$transferId") -> {
+            PhotoPacketCodec.isNackFor(packet, transferId) -> {
                 completeOutgoingPhotoTransfer(
                     chatId = chatId,
                     transferId = transferId,
                     success = false,
-                    toast = "Photo was not received"
+                    toast = "Photo was not received",
+                    owner = owner
                 )
             }
         }
@@ -5331,8 +6282,10 @@ class MainActivity : AppCompatActivity() {
         chatId: String,
         transferId: String,
         success: Boolean,
-        toast: String
+        toast: String,
+        owner: IdentityOperationOwner
     ) {
+        if (!ownerIsValid(owner, outgoingPhotoTransferId)) return
         val shouldComplete = synchronized(photoTransferLock) {
             if (outgoingPhotoTransferId != transferId || outgoingPhotoCompletionHandled) {
                 false
@@ -5344,16 +6297,20 @@ class MainActivity : AppCompatActivity() {
         if (!shouldComplete) return
 
         runOnUiThread {
+            if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@runOnUiThread
             Toast.makeText(this@MainActivity, toast, Toast.LENGTH_SHORT).show()
             rewriteChatLogPhotoEntry(chatId, transferId, success)
+            if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@runOnUiThread
+            db?.collection("transfers")?.document(transferId)?.update(
+                "state",
+                if (success) "done" else "failed"
+            )?.addOnFailureListener { e ->
+                if (ownerIsValid(owner, outgoingPhotoTransferId)) {
+                    Log.w(TAG, "photo transfer final state update failed: ${e.message}")
+                }
+            }
+            cleanupPhotoTransfer(owner)
         }
-
-        db?.collection("transfers")?.document(transferId)?.update(
-            "state",
-            if (success) "done" else "failed"
-        )?.addOnFailureListener { e -> Log.w(TAG, "photo transfer final state update failed: ${e.message}") }
-
-        cleanupPhotoTransfer()
     }
 
     private fun sendPhotoOverChannel(
@@ -5362,47 +6319,55 @@ class MainActivity : AppCompatActivity() {
         chatId: String,
         chunks: List<ByteArray>,
         encKeyB64: String,
-        ivB64: String
+        ivB64: String,
+        owner: IdentityOperationOwner
     ) {
         ioScope.launch {
             try {
+                if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@launch
                 // Protocol-clean PHO_START: 5 fields, no chatId (receiver knows senderId
                 // from Firestore doc + sets outgoingPhotoChatId in proceedWithPhotoOffer).
                 // Old receivers still accept the 6-field variant; new receivers handle both.
-                val startPacket = "PHO_START|$transferId|${chunks.size}|$encKeyB64|$ivB64"
+                val startPacket = PhotoPacketCodec.formatStart(transferId, chunks.size, encKeyB64, ivB64)
                 sendPhotoPacket(dc, startPacket)
                 chunks.forEachIndexed { index, chunk ->
-                    val chunkPacket = "PHO_CHUNK|$transferId|$index|${b64(chunk)}"
+                    if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@launch
+                    val chunkPacket = PhotoPacketCodec.formatChunk(transferId, index, b64(chunk))
                     sendPhotoPacket(dc, chunkPacket)
                     delay(10)
                 }
-                sendPhotoPacket(dc, "PHO_END|$transferId")
+                sendPhotoPacket(dc, PhotoPacketCodec.formatEnd(transferId))
 
                 runOnUiThread {
+                    if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@runOnUiThread
                     Toast.makeText(this@MainActivity, "Photo sent, waiting for receipt", Toast.LENGTH_SHORT).show()
                 }
 
                 android.os.Handler(mainLooper).postDelayed({
+                    if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@postDelayed
                     completeOutgoingPhotoTransfer(
                         chatId = chatId,
                         transferId = transferId,
                         success = false,
-                        toast = "Photo was not confirmed"
+                        toast = "Photo was not confirmed",
+                        owner = owner
                     )
                 }, PHOTO_DELIVERY_ACK_TIMEOUT_MS)
 
             } catch (e: Exception) {
+                if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@launch
                 // Send an explicit abort packet so receiver tears down immediately
                 // instead of relying on the watchdog timeout.
                 runCatching { dc.send(DataChannel.Buffer(
-                    java.nio.ByteBuffer.wrap("PHO_ABORT|$transferId".toByteArray(Charsets.UTF_8)),
+                    java.nio.ByteBuffer.wrap(PhotoPacketCodec.formatAbort(transferId).toByteArray(Charsets.UTF_8)),
                     false
                 )) }
                 completeOutgoingPhotoTransfer(
                     chatId = chatId,
                     transferId = transferId,
                     success = false,
-                    toast = "Photo send error: ${e.message}"
+                    toast = "Photo send error: ${e.message}",
+                    owner = owner
                 )
             }
         }
@@ -5430,17 +6395,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun listenIncomingPhotoTransfers() {
+        val lease = captureIdentityLease() ?: return
         val firestore = db ?: return
         incomingTransferListener?.remove()
         incomingTransferListener = firestore.collection("transfers")
             .whereEqualTo("receiverId", localId)
             .whereEqualTo("state", "pending")
             .addSnapshotListener { snap, error ->
+                if (!identityLeaseIsValid(lease)) return@addSnapshotListener
                 if (error != null) {
                     Log.w(TAG, "incoming photo transfer listener failed: ${error.message}")
                     return@addSnapshotListener
                 }
                 snap?.documentChanges?.forEach { change ->
+                    if (!identityLeaseIsValid(lease)) return@forEach
                     if (change.type == com.google.firebase.firestore.DocumentChange.Type.ADDED) {
                         val doc = change.document
                         val offer = doc.getString("offer") ?: return@forEach
@@ -5448,7 +6416,9 @@ class MainActivity : AppCompatActivity() {
                         val senderId = doc.getString("senderId") ?: return@forEach
                         // Skip stale offers by absolute age. A valid offer can be created
                         // before the receiver opens the app, so app start time is not safe here.
-                        val createdAt = doc.getLong("createdAt") ?: 0L
+                        val createdAt = doc.getTimestamp("createdAt")?.toDate()?.time
+                            ?: doc.getLong("createdAt")
+                            ?: 0L
                         val ageMs = System.currentTimeMillis() - createdAt
                         if (createdAt <= 0L || ageMs > PHOTO_OFFER_TTL_MS) {
                             Log.d(TAG, "Skipping stale photo offer tid=$transferId createdAt=$createdAt")
@@ -5458,13 +6428,20 @@ class MainActivity : AppCompatActivity() {
                                 .addOnFailureListener { _ -> /* may have no perms; ignore */ }
                             return@forEach
                         }
-                        acceptIncomingPhotoTransfer(doc.id, transferId, senderId, offer)
+                        acceptIncomingPhotoTransfer(doc.id, transferId, senderId, offer, lease)
                     }
                 }
             }
     }
 
-    private fun acceptIncomingPhotoTransfer(docId: String, transferId: String, senderId: String, offer: String) {
+    private fun acceptIncomingPhotoTransfer(
+        docId: String,
+        transferId: String,
+        senderId: String,
+        offer: String,
+        lease: IdentityNetworkLease
+    ) {
+        if (!identityLeaseIsValid(lease)) return
         val firestore = db ?: return
         val chatId = senderId
 
@@ -5481,13 +6458,17 @@ class MainActivity : AppCompatActivity() {
         // Whitelist: saved contacts and existing chats auto-accept; unknown senders prompt for consent.
         if (!shouldAutoAcceptPhotoFrom(senderId)) {
             runOnUiThread {
+                if (!identityLeaseIsValid(lease)) return@runOnUiThread
                 AlertDialog.Builder(this)
                     .setTitle("Photo from unknown sender")
                     .setMessage("Receive a photo from $senderId?")
                     .setPositiveButton("Accept") { _, _ ->
-                        proceedWithPhotoOffer(firestore, docId, transferId, senderId, offer)
+                        if (identityLeaseIsValid(lease)) {
+                            proceedWithPhotoOffer(firestore, docId, transferId, senderId, offer, lease)
+                        }
                     }
                     .setNegativeButton("Reject") { _, _ ->
+                        if (!identityLeaseIsValid(lease)) return@setNegativeButton
                         firestore.collection("transfers").document(docId)
                             .update("state", "rejected")
                             .addOnFailureListener { e -> Log.w(TAG, "rejected write failed: ${e.message}") }
@@ -5498,7 +6479,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        proceedWithPhotoOffer(firestore, docId, transferId, senderId, offer)
+        proceedWithPhotoOffer(firestore, docId, transferId, senderId, offer, lease)
     }
 
     private fun proceedWithPhotoOffer(
@@ -5506,112 +6487,97 @@ class MainActivity : AppCompatActivity() {
         docId: String,
         transferId: String,
         senderId: String,
-        offer: String
+        offer: String,
+        lease: IdentityNetworkLease
     ) {
+        if (!identityLeaseIsValid(lease)) return
+        val owner = IdentityOperationOwner(lease, transferId)
         val chatId = senderId
         outgoingPhotoTransferId = transferId
         outgoingPhotoChatId = chatId
         // Arm the inactivity watchdog right after we commit to receive — covers
         // every path: peer drops before sending data, mid-transfer freeze, etc.
-        armReceiveWatchdog()
+        armReceiveWatchdog(IdentityOperationOwner(lease, transferId))
 
-        runOnUiThread {
-            if (!setupPhotoTransferPcReceiver(transferId)) {
-                firestore.collection("transfers").document(docId)
-                    .update("state", "failed")
-                    .addOnFailureListener { e -> Log.w(TAG, "photo receiver setup failed state write failed: ${e.message}") }
-                cleanupPhotoTransfer()
-                return@runOnUiThread
-            }
-            photoTransferPc?.setRemoteDescription(object : SdpObserverAdapter() {
+        ioScope.launch {
+            val turnResult = turnCredentialProvider.acquire(owner.lease.generation)
+            if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@launch
+            withContext(Dispatchers.Main) {
+                if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@withContext
+                showRelayOutcomeIfUnavailable(turnResult)
+                if (installPhotoTransferPeer(docId, owner, turnResult, offerer = false) == null) {
+                    firestore.collection("transfers").document(docId)
+                        .update("state", "failed")
+                        .addOnFailureListener { e -> Log.w(TAG, "photo receiver setup failed state write failed: ${e.message}") }
+                    cleanupPhotoTransfer()
+                    return@withContext
+                }
+                photoTransferPc?.setRemoteDescription(object : SdpObserverAdapter() {
                 override fun onSetSuccess() {
+                    if (!ownerIsValid(owner, outgoingPhotoTransferId)) return
                     photoTransferPc?.createAnswer(object : SdpObserverAdapter() {
                         override fun onCreateSuccess(desc: SessionDescription?) {
+                            if (!ownerIsValid(owner, outgoingPhotoTransferId)) return
                             if (desc == null) return
                             photoTransferPc?.setLocalDescription(object : SdpObserverAdapter() {
                                 override fun onSetSuccess() {
+                                    if (!ownerIsValid(owner, outgoingPhotoTransferId)) return
                                     firestore.collection("transfers").document(docId).update(
-                                        mapOf("answer" to desc.description, "state" to "accepted")
+                                        SignalingDocuments.photoTransferAnswer(desc.description)
                                     )
-                                        .addOnSuccessListener { listenPhotoTransferCandidates(docId) }
+                                        .addOnSuccessListener {
+                                            if (ownerIsValid(owner, outgoingPhotoTransferId)) {
+                                                listenPhotoTransferCandidates(docId, owner)
+                                            }
+                                        }
                                         .addOnFailureListener { e ->
+                                            if (!ownerIsValid(owner, outgoingPhotoTransferId)) return@addOnFailureListener
                                             Log.w(TAG, "photo transfer answer write failed: ${e.message}")
-                                            cleanupPhotoTransfer()
+                                            cleanupPhotoTransfer(owner)
                                         }
                                 }
                                 override fun onSetFailure(error: String?) {
+                                    if (!ownerIsValid(owner, outgoingPhotoTransferId)) return
                                     Log.w(TAG, "photo answer local description failed: $error")
-                                    cleanupPhotoTransfer()
+                                    cleanupPhotoTransfer(owner)
                                 }
                             }, desc)
                         }
                         override fun onCreateFailure(error: String?) {
+                            if (!ownerIsValid(owner, outgoingPhotoTransferId)) return
                             Log.w(TAG, "photo answer create failed: $error")
-                            cleanupPhotoTransfer()
+                            cleanupPhotoTransfer(owner)
                         }
                     }, MediaConstraints())
                 }
                 override fun onSetFailure(error: String?) {
+                    if (!ownerIsValid(owner, outgoingPhotoTransferId)) return
                     Log.w(TAG, "photo offer remote description failed: $error")
-                    cleanupPhotoTransfer()
+                    cleanupPhotoTransfer(owner)
                 }
-            }, SessionDescription(SessionDescription.Type.OFFER, offer))
+                }, SessionDescription(SessionDescription.Type.OFFER, offer))
+            }
         }
     }
 
-    private fun setupPhotoTransferPcReceiver(transferId: String): Boolean {
-        val observer = object : PeerConnection.Observer {
-            override fun onDataChannel(dc: DataChannel) {
-                photoTransferDc = dc
-                setupPhotoReceiveChannel(dc)
-            }
-            override fun onIceCandidate(cand: IceCandidate) {
-                db?.collection("transfers")?.document(transferId)
-                    ?.collection("candidates")
-                    ?.add(mapOf(
-                        "sender" to localId,
-                        "sdpMid" to cand.sdpMid,
-                        "sdpMLineIndex" to cand.sdpMLineIndex,
-                        "candidate" to cand.sdp
-                    ))
-                    ?.addOnFailureListener { e -> Log.w(TAG, "photo receiver candidate write failed: ${e.message}") }
-            }
-            override fun onConnectionChange(state: PeerConnection.PeerConnectionState?) {
-                if (state == PeerConnection.PeerConnectionState.FAILED ||
-                    state == PeerConnection.PeerConnectionState.CLOSED) {
-                    runOnUiThread {
-                        Toast.makeText(this@MainActivity, "Photo transfer connection lost", Toast.LENGTH_SHORT).show()
-                        cleanupPhotoTransfer()
-                    }
-                }
-            }
-            override fun onIceCandidatesRemoved(p0: Array<out IceCandidate>?) {}
-            override fun onSignalingChange(p0: PeerConnection.SignalingState?) {}
-            override fun onIceConnectionChange(p0: PeerConnection.IceConnectionState?) {}
-            override fun onIceGatheringChange(p0: PeerConnection.IceGatheringState?) {}
-            override fun onIceConnectionReceivingChange(p0: Boolean) {}
-            override fun onAddStream(p0: MediaStream?) {}
-            override fun onRemoveStream(p0: MediaStream?) {}
-            override fun onAddTrack(p0: RtpReceiver?, p1: Array<out MediaStream>?) {}
-            override fun onRenegotiationNeeded() {}
-        }
-        photoTransferPc = createPhotoPeerConnection("setupPhotoTransferPcReceiver", observer) ?: run {
-            Log.e(TAG, "setupPhotoTransferPcReceiver: createPeerConnection returned null")
-            runOnUiThread { Toast.makeText(this, "Photo connection setup failed", Toast.LENGTH_SHORT).show() }
-            return false
-        }
-        return true
-    }
-
-    private fun setupPhotoReceiveChannel(dc: DataChannel) {
+    private fun setupPhotoReceiveChannel(dc: DataChannel, owner: IdentityOperationOwner) {
         dc.registerObserver(object : DataChannel.Observer {
             override fun onMessage(buffer: DataChannel.Buffer) {
+                if (!ownerIsValid(owner, outgoingPhotoTransferId)) return
+                if (buffer.data.remaining() > PhotoPacketCodec.MAX_PACKET_BYTES) {
+                    Log.w(TAG, "Oversized inbound photo packet rejected: ${buffer.data.remaining()} bytes")
+                    return
+                }
                 // Copy data here (ByteBuffer becomes invalid after callback returns)
                 val bytes = ByteArray(buffer.data.remaining()).also { buffer.data.get(it) }
                 val packet = bytes.toString(Charsets.UTF_8)
                 // Dispatch to main: keeps all assembly state and cleanupPhotoTransfer on main thread
                 // (dispose() from WebRTC callback thread = deadlock risk)
-                runOnUiThread { handlePhotoPacket(packet) }
+                runOnUiThread {
+                    if (ownerIsValid(owner, outgoingPhotoTransferId)) {
+                        handlePhotoPacket(packet, owner.lease)
+                    }
+                }
             }
             override fun onStateChange() {}
             override fun onBufferedAmountChange(p0: Long) {}
@@ -5633,83 +6599,115 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun handlePhotoPacket(packet: String) {
-        when {
-            packet.startsWith("PHO_START|") -> {
-                val parts = packet.split("|")
+    private fun handlePhotoPacket(packet: String, lease: IdentityNetworkLease) {
+        if (!identityLeaseIsValid(lease)) return
+        when (val parsed = PhotoPacketCodec.parseIncoming(packet)) {
+            is PhotoPacket.Start -> {
                 // Accept both v1 (6 fields with chatId) and v2 (5 fields, no chatId).
                 // chatId is unused — we trust outgoingPhotoChatId set by acceptIncoming.
-                if (parts.size < 5) return
-                val transferId = parts[1]
-                val totalChunks = parts[2].toIntOrNull() ?: return
-                val encKeyB64 = parts[3]
-                val ivB64 = parts[4]
-                val chatId = parts.getOrNull(5) ?: ""
+                val transferId = parsed.transferId
+                val totalChunks = parsed.totalChunks
+                val encKeyB64 = parsed.encryptedKey
+                val ivB64 = parsed.iv
+                val trustedChatId = outgoingPhotoChatId ?: return
 
-                // Guard against attacker-controlled OOM: cap chunks at a sane upper bound.
-                // 4096 chunks × ~12KB ≈ 48 MB max photo. Photos larger than this are rejected.
-                if (totalChunks <= 0 || totalChunks > 4096) {
+                if (transferId != outgoingPhotoTransferId) {
+                    Log.w(TAG, "PHO_START rejected — unexpected transferId=$transferId")
+                    return
+                }
+
+                // Bound array metadata here; per-chunk and cumulative encrypted bytes
+                // are separately capped before any decoded chunk is retained.
+                if (!PhotoPacketCodec.isSupportedChunkCount(totalChunks)) {
                     Log.w(TAG, "PHO_START rejected — invalid totalChunks=$totalChunks")
                     return
                 }
                 // Guard against PHO_START clobbering an in-flight assembly. Receiver-side
-                // photoTransferPc gate (setupPhotoTransferPcReceiver) usually prevents this,
+                // photoTransferPc setup usually prevents this,
                 // but defend in depth.
                 if (assemblingTransferId != null && assemblingTransferId != transferId) {
                     Log.w(TAG, "PHO_START while assembling ${assemblingTransferId} — ignoring new transfer $transferId")
                     return
                 }
 
+                val startCrypto = PhotoPacketCodec.decodeStartCrypto(
+                    encKeyB64, ivB64, ::b64decode
+                ) ?: run {
+                    Log.w(TAG, "PHO_START rejected — malformed crypto fields")
+                    return
+                }
+                val aesKeyBytes = runCatching {
+                    val kf = java.security.KeyFactory.getInstance("EC")
+                    val ephemPub = kf.generatePublic(
+                        java.security.spec.X509EncodedKeySpec(startCrypto.ephemeralPublicKey)
+                    )
+                    var decrypted: ByteArray? = null
+                    val keys = identityDecryptionKeyPairs
+                    for (kp in keys) {
+                        decrypted = runCatching {
+                            val ka = javax.crypto.KeyAgreement.getInstance("ECDH")
+                            ka.init(kp.private)
+                            ka.doPhase(ephemPub, true)
+                            val wrapAes = javax.crypto.spec.SecretKeySpec(sha256(ka.generateSecret()), "AES")
+                            val wrapCipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                            wrapCipher.init(javax.crypto.Cipher.DECRYPT_MODE, wrapAes,
+                                javax.crypto.spec.GCMParameterSpec(128, startCrypto.wrappingIv))
+                            wrapCipher.doFinal(startCrypto.wrappedAesKey)
+                        }.getOrNull()
+                        if (decrypted != null) break
+                    }
+                    decrypted ?: error("No identity key decrypted photo key")
+                }.getOrNull()?.takeIf { it.size == 32 } ?: run {
+                    Log.w(TAG, "PHO_START rejected — photo key decrypt failed")
+                    return
+                }
+
+                // Publish assembly state only after every attacker-controlled crypto
+                // field has been decoded, bounded, and the wrapped key authenticated.
                 assemblingTransferId = transferId
-                assemblingChatId = chatId
+                assemblingChatId = trustedChatId
                 assemblingExpected = totalChunks
                 assemblingChunks = arrayOfNulls(totalChunks)
                 assemblingReceived = 0
+                assemblingEncryptedBytes = 0
+                assemblingKey = aesKeyBytes
+                assemblingIv = startCrypto.photoIv
                 // Reset watchdog from "arm" state (set in proceedWithPhotoOffer)
                 // to "active": next 90s of silence aborts.
-                armReceiveWatchdog()
-                val keyParts = encKeyB64.split(":")
-                if (keyParts.size != 3) return
-                val aesKeyBytes = runCatching {
-                    val kp = myEcKeyPair ?: return
-                    val kf = java.security.KeyFactory.getInstance("EC")
-                    val ephemPub = kf.generatePublic(java.security.spec.X509EncodedKeySpec(b64decode(keyParts[0])))
-                    val ka = javax.crypto.KeyAgreement.getInstance("ECDH")
-                    ka.init(kp.private)
-                    ka.doPhase(ephemPub, true)
-                    val wrapAes = javax.crypto.spec.SecretKeySpec(sha256(ka.generateSecret()), "AES")
-                    val wrapIv = b64decode(keyParts[1])
-                    val wrapCipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
-                    wrapCipher.init(javax.crypto.Cipher.DECRYPT_MODE, wrapAes, javax.crypto.spec.GCMParameterSpec(128, wrapIv))
-                    wrapCipher.doFinal(b64decode(keyParts[2]))
-                }.getOrNull() ?: return
-
-                assemblingKey = aesKeyBytes
-                assemblingIv = b64decode(ivB64)
+                armReceiveWatchdog(IdentityOperationOwner(lease, transferId))
             }
 
-            packet.startsWith("PHO_CHUNK|") -> {
-                val parts = packet.split("|")
-                if (parts.size < 4) return
-                val transferId = parts[1]
+            is PhotoPacket.Chunk -> {
+                val transferId = parsed.transferId
                 if (transferId != assemblingTransferId) return
-                val index = parts[2].toIntOrNull() ?: return
-                val data = runCatching { b64decode(parts[3]) }.getOrNull() ?: return
+                val index = parsed.index
+                if (!PhotoPacketCodec.isSupportedEncodedChunk(parsed.encodedData)) {
+                    Log.w(TAG, "PHO_CHUNK rejected — encoded chunk too large")
+                    sendPhotoControlPacket(PhotoPacketCodec.formatNack(transferId, "chunk_too_large"))
+                    cleanupPhotoTransfer()
+                    return
+                }
+                val data = runCatching { b64decode(parsed.encodedData) }.getOrNull() ?: return
                 val arr = assemblingChunks ?: return
                 // Bounds check + dedup: duplicate index would double-count assemblingReceived
                 // and falsely satisfy assemblingReceived == assemblingExpected with a hole.
                 if (index in 0 until arr.size && arr[index] == null) {
+                    if (!PhotoPacketCodec.canRetainChunk(assemblingEncryptedBytes, data.size)) {
+                        Log.w(TAG, "PHO_CHUNK rejected — encrypted photo byte cap exceeded")
+                        sendPhotoControlPacket(PhotoPacketCodec.formatNack(transferId, "photo_too_large"))
+                        cleanupPhotoTransfer()
+                        return
+                    }
                     arr[index] = data
                     assemblingReceived++
+                    assemblingEncryptedBytes += data.size
                 }
                 // Reset the watchdog — peer is alive.
-                armReceiveWatchdog()
+                armReceiveWatchdog(IdentityOperationOwner(lease, transferId))
             }
 
-            packet.startsWith("PHO_ABORT|") -> {
-                val parts = packet.split("|")
-                if (parts.size < 2) return
-                val transferId = parts[1]
+            is PhotoPacket.Abort -> {
+                val transferId = parsed.transferId
                 if (transferId != assemblingTransferId) return
                 Log.d(TAG, "PHO_ABORT received tid=$transferId")
                 runOnUiThread {
@@ -5718,19 +6716,16 @@ class MainActivity : AppCompatActivity() {
                 cleanupPhotoTransfer()
             }
 
-            packet.startsWith("PHO_END|") -> {
-                val parts = packet.split("|")
-                if (parts.size < 2) return
-                val transferId = parts[1]
+            is PhotoPacket.End -> {
+                val transferId = parsed.transferId
                 if (transferId != assemblingTransferId) return
 
                 val chunks = assemblingChunks ?: return
                 val key = assemblingKey ?: return
                 val iv = assemblingIv ?: return
-                // Use outgoingPhotoChatId (= senderId, set by acceptIncomingPhotoTransfer).
-                // assemblingChatId contains the sender's remoteId which equals our own localId —
-                // wrong key for the local chat log and photo directory.
-                val chatId = outgoingPhotoChatId ?: assemblingChatId ?: return
+                // Captured from trusted outgoingPhotoChatId only after START validation;
+                // the legacy packet chatId never participates in local file routing.
+                val chatId = assemblingChatId ?: return
 
                 // C5: verify all chunks arrived before attempting decryption
                 if (assemblingReceived != assemblingExpected) {
@@ -5739,7 +6734,7 @@ class MainActivity : AppCompatActivity() {
                             "Photo transfer incomplete ($assemblingReceived/${assemblingExpected} chunks)",
                             Toast.LENGTH_SHORT).show()
                     }
-                    sendPhotoControlPacket("PHO_NACK|$transferId|incomplete")
+                    sendPhotoControlPacket(PhotoPacketCodec.formatNack(transferId, "incomplete"))
                     cleanupPhotoTransfer()
                     resetAssembly()
                     return
@@ -5761,7 +6756,7 @@ class MainActivity : AppCompatActivity() {
                     cipher.doFinal(encryptedBytes)
                 }.getOrElse { e ->
                     runOnUiThread { Toast.makeText(this, "Photo decrypt failed: ${e.message}", Toast.LENGTH_SHORT).show() }
-                    sendPhotoControlPacket("PHO_NACK|$transferId|decrypt_failed")
+                    sendPhotoControlPacket(PhotoPacketCodec.formatNack(transferId, "decrypt_failed"))
                     cleanupPhotoTransfer()
                     resetAssembly()
                     return
@@ -5769,33 +6764,73 @@ class MainActivity : AppCompatActivity() {
 
                 ioScope.launch {
                     try {
-                    val photoDir = File(filesDir, "photos/$chatId").also { it.mkdirs() }
-                    val dest = File(photoDir, "$transferId.jpg")
-                    dest.writeBytes(photoBytes)
-                    val path = dest.absolutePath
-                    sendPhotoControlPacket("PHO_ACK|$transferId")
-                    runOnUiThread {
-                        appendMessage(chatId, contactName(chatId), "[PHOTO:$path]")
-                        notifyIncomingMessage(chatId, "📷 Photo")
-                        Toast.makeText(this@MainActivity, "Photo received", Toast.LENGTH_SHORT).show()
-                    }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "photo save failed: ${e.message}")
-                        sendPhotoControlPacket("PHO_NACK|$transferId|save_failed")
-                        runOnUiThread {
-                            Toast.makeText(this@MainActivity, "Photo save failed", Toast.LENGTH_SHORT).show()
+                        if (!identityLeaseIsValid(lease)) return@launch
+                        val destination = try {
+                            incomingPhotoFileStore.store(chatId, transferId, photoBytes)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "photo save failed: ${e.message}")
+                            withContext(Dispatchers.Main) {
+                                if (!identityLeaseIsValid(lease)) return@withContext
+                                incomingPhotoCompletionProcessor(lease).fileStoreFailed(transferId)
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Photo save failed",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            return@launch
+                        }
+
+                        if (!identityLeaseIsValid(lease)) {
+                            runCatching { destination.delete() }
+                            return@launch
+                        }
+
+                        withContext(Dispatchers.Main) {
+                            if (!identityLeaseIsValid(lease)) return@withContext
+                            val result = incomingPhotoCompletionProcessor(lease).process(
+                                IncomingPhotoCompletionRequest(
+                                    transferId = transferId,
+                                    chatId = chatId,
+                                    finalPath = destination.absolutePath
+                                )
+                            )
+                            when (result) {
+                                IncomingPhotoCompletionResult.LOOKUP_FAILED,
+                                IncomingPhotoCompletionResult.HISTORY_PERSISTENCE_FAILED ->
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Photo save failed",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                IncomingPhotoCompletionResult.ACK_SEND_FAILED ->
+                                    Log.w(TAG, "photo ACK send failed: $transferId")
+                                else -> Unit
+                            }
                         }
                     } finally {
-                        runOnUiThread {
-                            cleanupPhotoTransfer()
-                            resetAssembly()
+                        withContext(Dispatchers.Main) {
+                            if (identityLeaseIsValid(lease) && assemblingTransferId == transferId) {
+                                cleanupPhotoTransfer()
+                                resetAssembly()
+                            }
                         }
                     }
                 }
 
                 return
             }
+            null -> Unit
         }
+    }
+
+    private fun onIncomingPhotoPersisted(
+        request: IncomingPhotoCompletionRequest,
+        lease: IdentityNetworkLease
+    ) {
+        if (!identityLeaseIsValid(lease)) return
+        notifyIncomingMessage(request.chatId, "📷 Photo")
+        Toast.makeText(this, "Photo received", Toast.LENGTH_SHORT).show()
     }
 
     private fun resetAssembly() {
@@ -5803,6 +6838,7 @@ class MainActivity : AppCompatActivity() {
         assemblingChatId = null
         assemblingChunks = null
         assemblingExpected = 0
+        assemblingEncryptedBytes = 0
         assemblingKey = null
         assemblingIv = null
         assemblingReceived = 0
@@ -5811,13 +6847,17 @@ class MainActivity : AppCompatActivity() {
 
     private val receiveWatchdogHandler by lazy { android.os.Handler(mainLooper) }
 
-    private fun armReceiveWatchdog() {
+    private fun armReceiveWatchdog(owner: IdentityOperationOwner) {
         cancelReceiveWatchdog()
         val task = Runnable {
             val tid = assemblingTransferId
-            if (tid != null) {
+            val currentTransferId = outgoingPhotoTransferId ?: tid
+            if (tid != null && ownerIsValid(owner, currentTransferId) && owner.operationId == tid) {
                 Log.w(TAG, "Photo receive watchdog fired: tid=$tid, dropping stale assembly")
                 runOnUiThread {
+                    if (!ownerIsValid(owner, outgoingPhotoTransferId ?: assemblingTransferId)) {
+                        return@runOnUiThread
+                    }
                     Toast.makeText(this@MainActivity,
                         "Photo receive timed out — sender unreachable",
                         Toast.LENGTH_SHORT).show()
@@ -5876,21 +6916,28 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun cleanupPhotoTransfer() {
-        // Called from main (PHO_END), IO scope (sendPhotoOverChannel catch), and
-        // WebRTC signaling threads (onConnectionChange FAILED). Without sync,
-        // concurrent `photoTransferPc?.dispose()` → native double-free crash.
-        synchronized(photoTransferLock) {
+    private fun cleanupPhotoTransfer(owner: IdentityOperationOwner? = null) {
+        val peer = photoTransferPc
+        val transfer = outgoingPhotoTransferId
+        // Dispose on the same dispatcher that applies ICE changes, outside the shared bookkeeping lock.
+        runOnUiThread {
+            if (photoTransferPc !== peer || outgoingPhotoTransferId != transfer ||
+                (owner != null && !ownerIsValid(owner, transfer))
+            ) return@runOnUiThread
+            val channel = photoTransferDc
+            synchronized(photoTransferLock) {
+                photoTransferDc = null
+                photoTransferPc = null
+                outgoingPhotoTransferId = null
+                outgoingPhotoChatId = null
+                photoSendInProgress = false
+                outgoingPhotoCompletionHandled = false
+            }
+            closePhotoIceRenewal()
             photoTransferListeners.forEach { runCatching { it.remove() } }
             photoTransferListeners.clear()
-            runCatching { photoTransferDc?.close() }
-            photoTransferDc = null
-            runCatching { photoTransferPc?.dispose() }
-            photoTransferPc = null
-            outgoingPhotoTransferId = null
-            outgoingPhotoChatId = null
-            photoSendInProgress = false
-            outgoingPhotoCompletionHandled = false
+            runCatching { channel?.close() }
+            runCatching { peer?.dispose() }
             resetAssembly()
         }
     }
@@ -5946,7 +6993,8 @@ class MainActivity : AppCompatActivity() {
             return android.widget.TextView(this).apply {
                 text = label
                 textSize = 14f
-                setTextColor(0xFFFFFFFF.toInt())
+                setTextColor(ContextCompat.getColor(this@MainActivity,
+                    if (primary) R.color.text_on_accent else R.color.text_primary))
                 gravity = android.view.Gravity.CENTER
                 background = ContextCompat.getDrawable(
                     this@MainActivity,
@@ -5955,6 +7003,7 @@ class MainActivity : AppCompatActivity() {
                 val padH = (18 * dp).toInt()
                 val padV = (10 * dp).toInt()
                 setPadding(padH, padV, padH, padV)
+                minHeight = (48 * dp).toInt()
                 isClickable = true
                 isFocusable = true
                 setOnClickListener { onClick() }
@@ -6233,10 +7282,12 @@ class MainActivity : AppCompatActivity() {
     // ─── End Photo Transfer ───────────────────────────────────────────────────
 
     private fun startCallSetupTimeout(callId: String, sessionId: String) {
+        val lease = captureIdentityLease() ?: return
+        val owner = IdentityOperationOwner(lease, callOwnerId(callId, sessionId) ?: return)
         cancelCallTimeout()
         callTimeoutJob = ioScope.launch {
             for (secondsLeft in CALL_SETUP_TIMEOUT_SECONDS downTo 1) {
-                val stillWaiting = currentCallId == callId &&
+                val stillWaiting = ownerIsValid(owner, callOwnerId()) && currentCallId == callId &&
                     currentSessionId == sessionId &&
                     !recording &&
                     (!::peerConnection.isInitialized ||
@@ -6246,7 +7297,7 @@ class MainActivity : AppCompatActivity() {
                 delay(1_000L)
             }
 
-            val timedOut = currentCallId == callId &&
+            val timedOut = ownerIsValid(owner, callOwnerId()) && currentCallId == callId &&
                 currentSessionId == sessionId &&
                 !recording &&
                 (!::peerConnection.isInitialized ||
@@ -6259,11 +7310,14 @@ class MainActivity : AppCompatActivity() {
                     "endedBy" to localId,
                     "endedSessionId" to sessionId,
                     "endedReason" to "timeout",
-                    "endedAt" to System.currentTimeMillis()
+                    "endedAt" to com.google.firebase.firestore.FieldValue.serverTimestamp()
                 )
             )
 
             runOnUiThread {
+                if (!ownerIsValid(owner, callOwnerId()) || recording ||
+                    (::peerConnection.isInitialized && peerConnection.connectionState() == PeerConnection.PeerConnectionState.CONNECTED)
+                ) return@runOnUiThread
                 cancelIncomingCallNotification()
                 resetPeerConnection(createLocalChannels = false)
                 returnToPostCallScreen()
@@ -6283,6 +7337,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startCallTimer() {
+        val lease = captureIdentityLease() ?: return
+        val owner = IdentityOperationOwner(lease, callOwnerId() ?: return)
         if (callStartedAtMs == 0L) callStartedAtMs = System.currentTimeMillis()
         if (callTimerJob?.isActive == true) return
         callTimerJob = ioScope.launch {
@@ -6290,6 +7346,7 @@ class MainActivity : AppCompatActivity() {
                 val elapsedSeconds = ((System.currentTimeMillis() - callStartedAtMs) / 1000L)
                     .coerceAtLeast(0L)
                 runOnUiThread {
+                    if (!ownerIsValid(owner, callOwnerId()) || !recording) return@runOnUiThread
                     binding.callTimer.text = formatCallDuration(elapsedSeconds)
                     binding.activeCallStatus.text = "Connected"
                 }
@@ -6327,103 +7384,96 @@ class MainActivity : AppCompatActivity() {
             optional.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
             optional.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "true"))
         }
-        val source = peerFactory.createAudioSource(constraints)
-        val track = peerFactory.createAudioTrack("audio-$localId", source).apply {
-            setEnabled(!micMuted)
+        CallAudioResources.open(hasRecordAudioPermission()) { resources ->
+            val source = peerFactory.createAudioSource(constraints)
+            resources.onInputRelease(source::dispose)
+            val track = peerFactory.createAudioTrack("audio-$localId", source)
+            resources.onOutputRelease(track::dispose)
+            check(track.setEnabled(!micMuted)) { "Could not enable WebRTC audio" }
+            checkNotNull(peerConnection.addTrack(track, listOf("stream-$localId"))) {
+                "Could not attach WebRTC audio"
+            }
+            localWebRtcAudioSource = source
+            localWebRtcAudioTrack = track
+            Log.d(LOG_TAG, "local WebRTC audio attached mode=${currentVoiceMode.label}")
         }
-        localWebRtcAudioSource = source
-        localWebRtcAudioTrack = track
-        peerConnection.addTrack(track, listOf("stream-$localId"))
-        Log.d(LOG_TAG, "local WebRTC audio attached mode=${currentVoiceMode.label}")
     }
 
     private fun startWebRtcAudio() {
         if (recording) return
-        cancelCallTimeout()
-        recording = true
-        configureAudioForCall()
-        localWebRtcAudioTrack?.setEnabled(!micMuted)
-        updateDebugStatus("webrtc audio ${currentVoiceMode.label}")
-        runOnUiThread { showActiveCallScreen() }
-        startCallTimer()
+        try {
+            val track = checkNotNull(localWebRtcAudioTrack) { "WebRTC audio track is unavailable" }
+            configureAudioForCall()
+            check(track.setEnabled(!micMuted)) { "Could not enable WebRTC audio" }
+            recording = true
+            cancelCallTimeout()
+            updateDebugStatus("webrtc audio ${currentVoiceMode.label}")
+            showActiveCallScreen()
+            startCallTimer()
+        } catch (error: Exception) {
+            audioFailed(error)
+        }
+    }
+
+    private fun audioFailed(error: Throwable) {
+        Log.e(LOG_TAG, "Call audio failed", error)
+        stopAudio()
+        Toast.makeText(this, R.string.call_audio_unavailable, Toast.LENGTH_LONG).show()
+        disconnectCall()
     }
 
     private fun startAudio() {
+        val lease = captureIdentityLease() ?: return
+        val owner = IdentityOperationOwner(lease, callOwnerId() ?: return)
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            runOnUiThread { if (ownerIsValid(owner, callOwnerId())) startAudio() }
+            return
+        }
+        if (!ownerIsValid(owner, callOwnerId()) || recording) return
+        if (!hasRecordAudioPermission()) {
+            audioFailed(SecurityException("Microphone permission is required"))
+            return
+        }
+        if (!currentVoiceMode.webRtcAudio && voiceChannel?.state() != DataChannel.State.OPEN) {
+            updateDebugStatus("voice not open")
+            return
+        }
+        if (!ensureCallForeground(owner)) return
         if (currentVoiceMode.webRtcAudio) {
             startWebRtcAudio()
             return
         }
-        if (recording) return
-        if (voiceChannel?.state() != DataChannel.State.OPEN) {
-            updateDebugStatus("voice not open")
-            return
-        }
-        cancelCallTimeout()
-        recording = true
-        configureAudioForCall()
-
-        val samplerate = 8000
         val mode = currentVoiceMode
-        val encoder = mode.codec2Mode?.let { Codec2Bridge(it) }
-        val decoder = mode.codec2Mode?.let { Codec2Bridge(it) }
-        val frameSize = mode.frameSamples(encoder)
-        val frameMs = ((frameSize * 1000L) / samplerate).coerceAtLeast(1L)
-        val frameBytes = frameSize * 2
-        val minRecordBuffer = AudioRecord.getMinBufferSize(
-            samplerate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        val minTrackBuffer = AudioTrack.getMinBufferSize(
-            samplerate,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        val recordBufferBytes = maxOf(minRecordBuffer, frameBytes * 6)
-        val trackBufferBytes = maxOf(minTrackBuffer, frameBytes * 12)
-        val record = AudioRecord(MediaRecorder.AudioSource.MIC, samplerate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recordBufferBytes)
-        configureCodec2AudioEffects(record.audioSessionId)
-        val track = AudioTrack(AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build(),
-            AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(samplerate)
-                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build(),
-            trackBufferBytes, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        val packets = voiceSession
+        val channel = voiceChannel ?: return
+        val session = try {
+            configureAudioForCall()
             val preferredType = if (speakerEnabled) {
                 AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
             } else {
                 AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
             }
-            findOutputDevice(preferredType)?.let { track.preferredDevice = it }
-        }
-
-        record.startRecording()
-        track.play()
-        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-            updateDebugStatus("mic failed")
-            recording = false
-            record.release()
-            track.release()
-            encoder?.release()
-            decoder?.release()
-            restoreAudioAfterCall()
+            Codec2AudioSession.open(this, mode.codec2Mode, RAW_PCM_SAMPLES_PER_FRAME, findOutputDevice(preferredType))
+        } catch (error: Exception) {
+            audioFailed(error)
             return
         }
+        codec2AudioSession = session
+        recording = true
+        cancelCallTimeout()
+        val record = session.record
+        val track = session.track
+        val encoder = session.encoder
+        val decoder = session.decoder
+        val frameSize = session.frameSize
+        val frameMs = session.frameMs
         updateDebugStatus("audio ${frameSize}sp ${frameMs}ms ${mode.label}")
-        audioRecord = record
-        audioTrack = track
-        runOnUiThread { showActiveCallScreen() }
-        startCallTimer()
-
         recordJob = ioScope.launch {
             try {
                 val buf = ShortArray(frameSize)
                 val mutedFrame = ShortArray(frameSize)
                 Log.d(LOG_TAG, "record loop start muted=$micMuted")
-                while (recording) {
+                while (recording && codec2AudioSession === session) {
                     val read = record.read(buf, 0, frameSize)
                     if (read > 0) {
                         val source = if (micMuted) {
@@ -6439,14 +7489,10 @@ class MainActivity : AppCompatActivity() {
                         } else {
                             encoder?.encode(prepared) ?: continue
                         }
-                        if (voiceChannel?.state() == DataChannel.State.OPEN) {
-                            if (voiceChannel?.send(DataChannel.Buffer(ByteBuffer.wrap(makeVoicePacket(encoded)), false)) == true) {
-                                voiceSent += 1
-                                if (voiceSent % 25 == 0) updateDebugStatus("voice sent")
-                            } else {
-                                Log.w(LOG_TAG, "voice send returned false state=${voiceChannel?.state()}")
-                            }
-                        }
+                        if (packets.send(encoded) { packet ->
+                            channel.state() == DataChannel.State.OPEN &&
+                                channel.send(DataChannel.Buffer(ByteBuffer.wrap(packet), false))
+                        } && packets.sent % 25 == 0) updateDebugStatus("voice sent")
                     } else if (read < 0) {
                         Log.w(LOG_TAG, "record read error=$read")
                         delay(frameMs)
@@ -6459,23 +7505,22 @@ class MainActivity : AppCompatActivity() {
                 throw error
             } catch (error: Throwable) {
                 Log.e(LOG_TAG, "record loop failed", error)
-                recording = false
-                updateDebugStatus("record error ${error.javaClass.simpleName}")
+                runOnUiThread { if (codec2AudioSession === session) audioFailed(error) }
             } finally {
                 Log.d(LOG_TAG, "record loop stop recording=$recording")
-                encoder?.release()
-                runCatching { record.stop() }
-                runCatching { record.release() }
-                if (audioRecord === record) audioRecord = null
-                if (!recording) restoreAudioAfterCall()
+                runCatching { session.closeInput() }.onFailure { Log.w(LOG_TAG, "Audio input cleanup failed", it) }
+            }
+        }.also { job ->
+            job.invokeOnCompletion {
+                runCatching { session.closeInput() }.onFailure { Log.w(LOG_TAG, "Audio input cleanup failed", it) }
             }
         }
 
         playJob = ioScope.launch {
             try {
                 Log.d(LOG_TAG, "play loop start")
-                while (recording) {
-                    val encoded = nextVoiceFrame()
+                while (recording && codec2AudioSession === session) {
+                    val encoded = packets.nextFrame()
                     val pcm = if (encoded != null) {
                         if (mode.rawPcm) {
                             bytesToPcm(encoded, frameSize)
@@ -6492,55 +7537,29 @@ class MainActivity : AppCompatActivity() {
                         updateDebugStatus("play write=$written")
                         delay(frameMs)
                     }
-                    voicePlayed += 1
-                    if (voicePlayed % 25 == 0) updateDebugStatus("voice play")
+                    packets.didPlay()
+                    if (packets.played % 25 == 0) updateDebugStatus("voice play")
                 }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
                 Log.e(LOG_TAG, "play loop failed", error)
-                updateDebugStatus("play error ${error.javaClass.simpleName}")
+                runOnUiThread { if (codec2AudioSession === session) audioFailed(error) }
             } finally {
                 Log.d(LOG_TAG, "play loop stop recording=$recording")
-                decoder?.release()
-                runCatching { track.pause() }
-                runCatching { track.flush() }
-                runCatching { track.release() }
-                if (audioTrack === track) audioTrack = null
+                runCatching { session.closeOutput() }.onFailure { Log.w(LOG_TAG, "Audio output cleanup failed", it) }
+            }
+        }.also { job ->
+            job.invokeOnCompletion {
+                runCatching { session.closeOutput() }.onFailure { Log.w(LOG_TAG, "Audio output cleanup failed", it) }
             }
         }
-    }
-
-    private fun configureCodec2AudioEffects(audioSessionId: Int) {
-        releaseCodec2AudioEffects()
-        noiseSuppressor = if (NoiseSuppressor.isAvailable()) {
-            NoiseSuppressor.create(audioSessionId)?.apply { enabled = true }
-        } else {
-            null
+        if (recordJob?.isActive != true || playJob?.isActive != true) {
+            audioFailed(IllegalStateException("Audio workers did not start"))
+            return
         }
-        acousticEchoCanceler = if (AcousticEchoCanceler.isAvailable()) {
-            AcousticEchoCanceler.create(audioSessionId)?.apply { enabled = true }
-        } else {
-            null
-        }
-        automaticGainControl = if (AutomaticGainControl.isAvailable()) {
-            AutomaticGainControl.create(audioSessionId)?.apply { enabled = true }
-        } else {
-            null
-        }
-        Log.d(
-            LOG_TAG,
-            "codec2 effects ns=${noiseSuppressor?.enabled} aec=${acousticEchoCanceler?.enabled} agc=${automaticGainControl?.enabled}"
-        )
-    }
-
-    private fun releaseCodec2AudioEffects() {
-        noiseSuppressor?.release()
-        acousticEchoCanceler?.release()
-        automaticGainControl?.release()
-        noiseSuppressor = null
-        acousticEchoCanceler = null
-        automaticGainControl = null
+        showActiveCallScreen()
+        startCallTimer()
     }
 
     private fun preparePcmForCodec2(source: ShortArray, mode: VoiceMode): ShortArray {
@@ -6573,14 +7592,6 @@ class MainActivity : AppCompatActivity() {
         return output
     }
 
-    private fun makeVoicePacket(encoded: ByteArray): ByteArray {
-        val seq = txVoiceSeq++
-        return ByteBuffer.allocate(VOICE_HEADER_BYTES + encoded.size)
-            .putInt(seq)
-            .put(encoded)
-            .array()
-    }
-
     private fun pcmToBytes(pcm: ShortArray): ByteArray {
         val bytes = ByteArray(pcm.size * 2)
         ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(pcm)
@@ -6594,66 +7605,16 @@ class MainActivity : AppCompatActivity() {
         return samples
     }
 
-    private fun receiveVoicePacket(packet: ByteArray) {
-        val expectedPayloadBytes = currentVoiceMode.expectedPayloadBytes()
-        if (packet.size < VOICE_HEADER_BYTES + expectedPayloadBytes) return
-
-        val buffer = ByteBuffer.wrap(packet)
-        val seq = buffer.int
-        val encoded = ByteArray(packet.size - VOICE_HEADER_BYTES)
-        buffer.get(encoded)
-
-        synchronized(voiceJitterBuffer) {
-            voiceJitterBuffer[seq] = encoded
-            voiceReceived += 1
-            if (voiceReceived % 25 == 0) updateDebugStatus("voice recv")
-            while (voiceJitterBuffer.size > MAX_JITTER_FRAMES) {
-                voiceJitterBuffer.pollFirstEntry()
-            }
-        }
-    }
-
-    private fun nextVoiceFrame(): ByteArray? {
-        synchronized(voiceJitterBuffer) {
-            if (rxVoiceSeq == null) {
-                if (voiceJitterBuffer.size < START_JITTER_FRAMES) return null
-                rxVoiceSeq = voiceJitterBuffer.firstKey()
-            }
-
-            val seq = rxVoiceSeq ?: return null
-            val firstBufferedSeq = if (voiceJitterBuffer.isEmpty()) null else voiceJitterBuffer.firstKey()
-            if (firstBufferedSeq != null && seq < firstBufferedSeq) {
-                // Resync: advance rxVoiceSeq PAST the frame we're about to return.
-                // Previous code set `rxVoiceSeq = firstBufferedSeq` and then removed
-                // that key — the next call would re-enter the gap branch and skip
-                // the legitimate next frame, causing audible clicks every jitter.
-                rxVoiceSeq = firstBufferedSeq + 1
-                Log.d(LOG_TAG, "voice resync old=$seq new=$firstBufferedSeq buffered=${voiceJitterBuffer.size}")
-                return voiceJitterBuffer.remove(firstBufferedSeq)
-            }
-
-            if (!voiceJitterBuffer.containsKey(seq)) {
-                val nextBufferedSeq = firstBufferedSeq
-                if (nextBufferedSeq != null && nextBufferedSeq - seq > MAX_MISSING_VOICE_FRAMES) {
-                    rxVoiceSeq = nextBufferedSeq + 1
-                    Log.d(LOG_TAG, "voice skip gap=${nextBufferedSeq - seq} expected=$seq next=$nextBufferedSeq buffered=${voiceJitterBuffer.size}")
-                    return voiceJitterBuffer.remove(nextBufferedSeq)
-                }
-            }
-
-            rxVoiceSeq = seq + 1
-            voiceJitterBuffer.headMap(seq).clear()
-            return voiceJitterBuffer.remove(seq)
-        }
-    }
-
     private fun listenCandidates() {
+        val lease = captureIdentityLease() ?: return
         val firestore = db ?: return
         val callId = currentCallId ?: return
         val listener = firestore.collection("calls").document(callId)
             .collection("candidates")
             .addSnapshotListener { snap, _ ->
+                if (!identityLeaseIsValid(lease) || callIceRenewal?.usesCompleteSdp == true) return@addSnapshotListener
                 snap?.documentChanges?.forEach {
+                    if (!identityLeaseIsValid(lease)) return@forEach
                     val document = it.document
                     val map = document.data
                     val sessionId = map["sessionId"] as? String
@@ -6665,7 +7626,7 @@ class MainActivity : AppCompatActivity() {
                     val candidate = map["candidate"] as String? ?: return@forEach
                     Log.d(LOG_TAG, "remote candidate ${candidateType(candidate)} mid=$sdpMid")
                     val cand = IceCandidate(sdpMid, sdpMLineIndex, candidate)
-                    if (::peerConnection.isInitialized) peerConnection.addIceCandidate(cand)
+                    if (!callPeerDisposed) peerConnection.addIceCandidate(cand)
                 }
         }
         addListener(listener)
@@ -6677,34 +7638,67 @@ class MainActivity : AppCompatActivity() {
     private fun firestoreOrWarn(): FirebaseFirestore? {
         val firestore = db
         if (firestore == null) {
-            runOnUiThread { binding.status.text = "Missing Firebase config" }
+            runOnUiThread { binding.status.setText(R.string.missing_firebase_config) }
         }
         return firestore
     }
 
-    private fun resetPeerConnection(createLocalChannels: Boolean) {
-        cancelCallTimeout()
-        // Stop the call foreground service / notification on every teardown path
-        // (remote ended, finishCallAndReturn, etc.) — no-op when not running.
-        CallForegroundService.stop(this)
-        stopAudio()
-        removeListeners()
-        voiceChannel?.close()
-        messageChannel?.close()
+    private fun identityReadyForSend(): Boolean {
+        val lease = captureIdentityLease()
+        if (identityMigrationReady && identityPublicKeyPair != null && identityLeaseIsValid(lease)) {
+            return true
+        }
+        showIdentityUnavailable()
+        return false
+    }
+
+    private fun showIdentityUnavailable() {
+        runOnUiThread {
+            binding.status.setText(R.string.identity_verification_unavailable_retrying)
+            binding.chatStatus.setText(R.string.identity_verification_unavailable_retrying)
+        }
+    }
+
+    private fun disposeCallPeer() {
+        if (callPeerDisposed) return
+        callPeerDisposed = true
+        val voice = voiceChannel
+        val messages = messageChannel
         voiceChannel = null
         messageChannel = null
-        localWebRtcAudioTrack?.dispose()
-        localWebRtcAudioSource?.dispose()
-        localWebRtcAudioTrack = null
-        localWebRtcAudioSource = null
-        runCatching {
-            if (::peerConnection.isInitialized) {
-                peerConnection.close()
-                peerConnection.dispose()
-            }
-        }.onFailure { Log.w(TAG, "resetPeerConnection dispose error: ${it.message}") }
+        runCatching { voice?.close() }.onFailure { Log.w(TAG, "Voice channel close failed", it) }
+        runCatching { messages?.close() }.onFailure { Log.w(TAG, "Message channel close failed", it) }
+        disposeLocalWebRtcAudio()
+        runCatching { peerConnection.close() }.onFailure { Log.w(TAG, "call peer close failed", it) }
+        runCatching { peerConnection.dispose() }.onFailure { Log.w(TAG, "call peer disposal failed", it) }
+    }
+
+    private fun resetPeerConnection(
+        createLocalChannels: Boolean,
+        owner: IdentityOperationOwner? = null,
+        turnResult: TurnCredentialResult? = null,
+        operationCallId: String? = null,
+        operationSessionId: String? = null
+    ): Boolean {
+        callIceRenewal?.close()
+        callIceRenewal = null
+        cancelCallTimeout()
+        stopAudio()
+        removeListeners()
+        disposeCallPeer()
         clearCallState()
-        initPeerConnection(createLocalChannels)
+        currentCallId = operationCallId
+        currentSessionId = operationSessionId
+        val initialized = initPeerConnection(
+            createLocalChannels,
+            owner?.lease ?: captureIdentityLease(),
+            owner,
+            turnResult
+        )
+        if (!initialized) clearCallState()
+        if (owner != null && pendingCallSetupOwnerId == owner.operationId) {
+            pendingCallSetupOwnerId = null
+        }
         if (!createLocalChannels) {
             runOnUiThread {
                 showCallControls(false)
@@ -6713,71 +7707,65 @@ class MainActivity : AppCompatActivity() {
                 binding.activeCallScreen.visibility = View.GONE
             }
         }
+        return initialized
     }
 
     private fun disconnectCall() {
-        // Stop the call foreground service / notification regardless of path.
-        CallForegroundService.stop(this)
-
         val firestore = db
         val callId = currentCallId
         val sessionId = currentSessionId
-        if (firestore == null || callId == null) {
-            cancelIncomingCallNotification()
-            resetPeerConnection(createLocalChannels = false)
-            returnToPostCallScreen()
-            showCallControls(false)
-            updateDebugStatus("disconnected")
-            return
-        }
-
-        val callRef = firestore.collection("calls").document(callId)
-        callRef.update(
-            mapOf(
-                "state" to "ended",
-                "endedBy" to localId,
-                "endedSessionId" to sessionId,
-                "endedAt" to System.currentTimeMillis()
-            )
-        ).addOnCompleteListener {
-            cancelIncomingCallNotification()
-            resetPeerConnection(createLocalChannels = false)
-            returnToPostCallScreen()
-            showCallControls(false)
-            updateDebugStatus("disconnected")
-            // Clean up Firestore call document so stale data doesn't accumulate
-            callRef.delete().addOnFailureListener { e ->
-                Log.w(TAG, "clearCallDocument failed: ${e.message}")
+        val lease = captureIdentityLease()
+        if (firestore != null && callId != null && sessionId != null) {
+            val callRef = firestore.collection("calls").document(callId)
+            callRef.update(
+                mapOf(
+                    "state" to "ended",
+                    "endedBy" to localId,
+                    "endedSessionId" to sessionId,
+                    "endedAt" to com.google.firebase.firestore.FieldValue.serverTimestamp()
+                )
+            ).addOnCompleteListener { result ->
+                if (!result.isSuccessful) Log.w(TAG, "Could not signal call end", result.exception)
+                if (identityLeaseIsValid(lease) && (currentCallId != callId || currentSessionId == sessionId)) {
+                    callRef.delete().addOnFailureListener { Log.w(TAG, "clearCallDocument failed", it) }
+                }
             }
         }
+        // Local teardown is immediate; an old server completion never resets a new call.
+        cancelIncomingCallNotification()
+        resetPeerConnection(createLocalChannels = false)
+        returnToPostCallScreen()
+        showCallControls(false)
+        updateDebugStatus("disconnected")
+    }
+
+    private fun disposeLocalWebRtcAudio() {
+        val track = localWebRtcAudioTrack
+        val source = localWebRtcAudioSource
+        localWebRtcAudioTrack = null
+        localWebRtcAudioSource = null
+        runCatching { track?.dispose() }.onFailure { Log.w(LOG_TAG, "WebRTC track cleanup failed", it) }
+        runCatching { source?.dispose() }.onFailure { Log.w(LOG_TAG, "WebRTC source cleanup failed", it) }
     }
 
     private fun stopAudio() {
+        voiceSession.close()
         recording = false
+        foregroundCallOwner = null
+        runCatching { CallForegroundService.stop(this) }.onFailure { Log.w(LOG_TAG, "Call service stop failed", it) }
         stopCallTimer()
+        val session = codec2AudioSession
+        codec2AudioSession = null
+        session?.stop()
+        if (recordJob == null) runCatching { session?.closeInput() }.onFailure { Log.w(LOG_TAG, "Audio startup input cleanup failed", it) }
+        if (playJob == null) runCatching { session?.closeOutput() }.onFailure { Log.w(LOG_TAG, "Audio startup output cleanup failed", it) }
         recordJob?.cancel()
         playJob?.cancel()
         recordJob = null
         playJob = null
-
-        audioRecord?.let { record ->
-            runCatching {
-                record.stop()
-                record.release()
-            }
-        }
-        audioTrack?.let { track ->
-            runCatching {
-                track.pause()
-                track.flush()
-                track.release()
-            }
-        }
-        audioRecord = null
-        audioTrack = null
-        localWebRtcAudioTrack?.setEnabled(false)
-        releaseCodec2AudioEffects()
-        restoreAudioAfterCall()
+        runCatching { localWebRtcAudioTrack?.setEnabled(false) }
+            .onFailure { Log.w(LOG_TAG, "WebRTC audio stop failed", it) }
+        runCatching { restoreAudioAfterCall() }.onFailure { Log.w(LOG_TAG, "Audio route restore failed", it) }
     }
 
     private fun releaseSharedCodec() {
@@ -6787,20 +7775,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearCallState() {
-        synchronized(voiceJitterBuffer) {
-            voiceJitterBuffer.clear()
-        }
-        synchronized(pendingMessages) {
-            pendingMessages.clear()
-        }
+        voiceSession.close()
+        voiceSession = VoiceSession()
         processedCandidateIds.clear()
-        txVoiceSeq = 0
-        rxVoiceSeq = null
         answerProcessed = false
         offerProcessed = false
-        voiceSent = 0
-        voiceReceived = 0
-        voicePlayed = 0
         micMuted = false
         speakerEnabled = true
         currentSessionId = null
@@ -6809,9 +7788,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateDebugStatus(event: String) {
-        val pcState = if (::peerConnection.isInitialized) peerConnection.connectionState().toString() else "none"
+        val pcState = if (!callPeerDisposed) peerConnection.connectionState().toString() else "none"
         val peer = remoteId.takeIf { it.isNotBlank() }?.let { contactName(it) } ?: "no contact"
-        val status = "$localId -> $peer | $event | v $voiceSent/$voiceReceived/$voicePlayed"
+        val status = "$localId -> $peer | $event | v ${voiceSession.sent}/${voiceSession.received}/${voiceSession.played}"
         Log.d(
             LOG_TAG,
             "$status pc=$pcState voice=${voiceChannel?.state()} msg=${messageChannel?.state()}"
@@ -6835,13 +7814,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        NotificationForegroundState.onStopped(this)
+        // Revoke callback capabilities before any listener/native cleanup.
+        deactivateIdentityNetwork()
+        runCatching { unregisterReceiver(audioServiceFailureReceiver) }
+            .onFailure { Log.w(LOG_TAG, "Audio service receiver cleanup failed", it) }
+        cancelUpdateOperation()
+        pendingBackupSecret?.fill(0)
+        pendingBackupSecret = null
+        pendingRestoreUri = null
         super.onDestroy()
+        identityMigrationJob?.cancel()
+        identityMigrationJob = null
+        securePrefsUnavailableDialog?.dismiss()
+        securePrefsUnavailableDialog = null
         // Cancel coroutines first — stops any in-flight IO that touches native objects.
         ioScope.cancel()
         messagePollJob = null
         cancelCallTimeout()
         stopIncomingRing()
         stopAudio()
+        disposeLocalWebRtcAudio()
         removeListeners()
         incomingListener?.remove()
         incomingListener = null
@@ -6854,28 +7847,19 @@ class MainActivity : AppCompatActivity() {
         cleanupPhotoTransfer()
         releaseSharedCodec()
         // Wrap WebRTC dispose in try-catch: callbacks on other threads may still fire briefly.
-        runCatching {
-            if (::peerConnection.isInitialized) {
-                peerConnection.close()
-                peerConnection.dispose()
-            }
-        }.onFailure { Log.w(TAG, "peerConnection dispose error: ${it.message}") }
+        disposeCallPeer()
         runCatching {
             if (::peerFactory.isInitialized) peerFactory.dispose()
         }.onFailure { Log.w(TAG, "peerFactory dispose error: ${it.message}") }
     }
 
     companion object {
+        private val PROCESS_UPDATE_JOB_GATE = UpdateJobGate()
         private const val REQ_RECORD_AUDIO = 1001
         private const val REQ_POST_NOTIFICATIONS = 1002
-        private const val TEXT_RETRY_COUNT = 6
-        private const val TEXT_RETRY_DELAY_MS = 2_000L
         private const val MESSAGE_POLL_MS = 5_000L
+        private const val CLOUD_MESSAGE_SYNC_PAGE_SIZE = 50
         private const val CALL_SETUP_TIMEOUT_SECONDS = 30
-        private const val VOICE_HEADER_BYTES = 4
-        private const val START_JITTER_FRAMES = 3
-        private const val MAX_JITTER_FRAMES = 24
-        private const val MAX_MISSING_VOICE_FRAMES = 6
         private const val RAW_PCM_SAMPLES_PER_FRAME = 160
         private const val CODEC2_TARGET_RMS = 6500.0
         private const val CODEC2_MAX_GAIN = 3.0
@@ -6895,13 +7879,13 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_CONTACT_PREFIX = "contact_name_"
         private const val KEY_CHAT_LOG_PREFIX = "chat_log_"
         private const val KEY_CHAT_READ_PREFIX = "chat_read_count_"
-        private const val KEY_APP_IN_FOREGROUND = "app_in_foreground"
         private const val KEY_APP_LOCK_ENABLED = "app_lock_enabled"
         private const val KEY_APP_PIN_HASH = "app_pin_hash"
         // ── v2 auth (photo + password) ─────────────────────────────────
         private const val KEY_AUTH_VERSION = "auth_version"
         private const val KEY_V2_CRYPTO_SECRET = "v2_crypto_secret"
         private const val V2_PBKDF2_ITERS = 600_000
+        private const val IDENTITY_MIGRATION_RETRY_MS = 5_000L
         // ── Photo transfer hardening (v1.14.16) ──────────────────────────
         /** Stale-offer cutoff: ignore pending transfers older than this when listening. */
         private const val PHOTO_OFFER_TTL_MS = 10 * 60_000L
@@ -6915,12 +7899,9 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_APP_PIN_SALT = "app_pin_salt"
         private const val KEY_PIN_FAILURES = "app_pin_failures"
         private const val KEY_PIN_LOCKOUT_UNTIL = "app_pin_lockout_until"
-        private const val BACKUP_MAGIC = "XLINKBAK"
         // v3 = PBKDF2 + random 16-byte salt (defeats GPU brute force).
         // v2 = legacy SHA-256 derivation; still supported on import.
         private const val BACKUP_VERSION = 3
-        private const val BACKUP_SALT_BYTES = 16
-        private const val BACKUP_PBKDF2_ITERS = 600_000
         // ── Reply-to / Groups (v1.14.20) ─────────────────────────────────
         private const val KEY_REPLY_PREFIX = "reply_"          // reply_{msgId} → original msgId
         private const val KEY_GROUP_IDS = "group_ids"          // Set<groupId>
@@ -6928,6 +7909,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_GROUP_MEMBERS_PREFIX = "group_members_"
         private const val KEY_GROUP_ADMIN_PREFIX = "group_admin_"
         private const val GROUP_ID_PREFIX = "g:"
+        private const val GROUP_MEMBERSHIP_RETRY_MS = 30_000L
 
         /** 64-emoji alphabet (power of 2 so byte → index is a simple AND mask). */
         private val FINGERPRINT_ALPHABET = arrayOf(
@@ -6940,9 +7922,12 @@ class MainActivity : AppCompatActivity() {
             "⚽","🏀","🏈","🎾","🎸","🎺","🎷","🎹",
             "🌙","⭐","☀️","🌈","❄️","🔥","💧","🌊"
         )
-        private const val BACKUP_IV_BYTES = 12
         private const val KEY_BACKUP_LAST_PATH = "backup_last_path"
         private const val KEY_SEEN_MESSAGE_IDS = "seen_message_ids"
+        private const val KEY_DELETED_CLOUD_MESSAGE_IDS = "deleted_cloud_message_ids"
+        private const val KEY_DELETED_CLOUD_MESSAGE_TOMBSTONES = "deleted_cloud_message_tombstones_v1"
+        private const val KEY_CLOUD_DELIVERY_RECEIPT_OUTBOX = "cloud_delivery_receipt_outbox_v1"
+        private const val KEY_GROUP_FANOUT_QUEUE = "group_fanout_queue_v1"
         private const val KEY_FCM_TOKEN = "fcm_token"
         private const val KEY_UNREAD_NOTIFICATION_COUNT = "unread_notification_count"
         private const val PHOTO_ACCOUNT_KEY_SALT = "x-link-photo-key-v1"

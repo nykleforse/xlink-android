@@ -152,6 +152,16 @@ New features and fixes:
 - *Full-width chat search distinguishes an empty chat list from a search with no matches and offers to add a new contact when you paste an unfamiliar ID.*
 - *Production APK signing and signed update manifests are enabled. If your installed build uses a different signing certificate, back up your data before reinstalling.*
 
+Version v3.1
+
+New features and fixes:
+
+- *Android version updated to 3.1 (build 3001), preserving the production signing certificate for in-app upgrades.*
+- *Identity startup failures now show an actionable retry state instead of disabling the whole interface silently.*
+- *Message drafts, replies, push navigation, read receipts, backup export, and call setup now reject stale callbacks and report failures safely.*
+- *Call permission results are bound to the exact target, identity lease, and incoming call session.*
+- *Android API 23–25 now uses a compatible PBKDF2 fallback without changing key derivation on newer devices.*
+
 Next versions:
 
 - Add a new version chapter below this one.

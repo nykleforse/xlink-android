@@ -5,8 +5,6 @@ import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.spec.ECGenParameterSpec
-import javax.crypto.SecretKeyFactory
-import javax.crypto.spec.PBEKeySpec
 
 internal interface IdentityKeyDeriver {
     fun pbkdf2(
@@ -29,14 +27,12 @@ internal class LegacyIdentityKeyDeriver : IdentityKeyDeriver {
         iters: Int,
         length: Int
     ): ByteArray {
-        val spec = PBEKeySpec(
-            password.map { it.toInt().toChar() }.toCharArray(),
-            salt,
-            iters,
-            length * 8
-        )
-        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        return factory.generateSecret(spec).encoded
+        val passwordChars = CharArray(password.size) { password[it].toInt().toChar() }
+        return try {
+            Pbkdf2Compat.derive(passwordChars, salt, iters, length)
+        } finally {
+            passwordChars.fill('\u0000')
+        }
     }
 
     /** 8-char uppercase hex ID, derived deterministically from photo secret. */

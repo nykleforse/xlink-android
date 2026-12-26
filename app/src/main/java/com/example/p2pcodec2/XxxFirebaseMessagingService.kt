@@ -25,8 +25,7 @@ import org.json.JSONObject
 class XxxFirebaseMessagingService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        val prefs = securePrefsOrNull() ?: return
-        prefs.edit().putString(KEY_FCM_TOKEN, token).apply()
+        sendBroadcast(Intent(ACTION_TOKEN_REFRESHED).setPackage(packageName))
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
@@ -252,8 +251,8 @@ class XxxFirebaseMessagingService : FirebaseMessagingService() {
         getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
     companion object {
+        internal const val ACTION_TOKEN_REFRESHED = "com.example.xxxlinkxxx.action.FCM_TOKEN_REFRESHED"
         private const val KEY_CONTACT_PREFIX = "contact_name_"
-        private const val KEY_FCM_TOKEN = "fcm_token"
         private const val KEY_UNREAD_NOTIFICATION_COUNT = "unread_notification_count"
         private const val KEY_MESSAGE_NOTIFICATION_DEDUPE = "message_notification_dedupe_v1"
         private const val LOG_TAG = "XLinkPush"

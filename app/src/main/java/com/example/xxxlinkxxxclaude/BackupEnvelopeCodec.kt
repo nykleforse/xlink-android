@@ -5,9 +5,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
-import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 internal object BackupEnvelopeCodec {
@@ -26,16 +24,17 @@ internal object BackupEnvelopeCodec {
 
     /** v3 derivation: PBKDF2-HMAC-SHA256 with the envelope's 16-byte salt. */
     internal fun deriveV3Key(photoSecret: ByteArray, salt: ByteArray): SecretKey {
-        val spec = PBEKeySpec(
-            photoSecret.map { it.toInt().toChar() }.toCharArray(),
-            salt,
-            PBKDF2_ITERS,
-            256
-        )
-        val derived = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-            .generateSecret(spec)
-            .encoded
-        return SecretKeySpec(derived, "AES")
+        val passwordChars = CharArray(photoSecret.size) { photoSecret[it].toInt().toChar() }
+        try {
+            val derived = Pbkdf2Compat.derive(passwordChars, salt, PBKDF2_ITERS, 32)
+            return try {
+                SecretKeySpec(derived, "AES")
+            } finally {
+                derived.fill(0)
+            }
+        } finally {
+            passwordChars.fill('\u0000')
+        }
     }
 
     /** Production v3 encoder: fresh random 16-byte salt and 12-byte IV per envelope. */

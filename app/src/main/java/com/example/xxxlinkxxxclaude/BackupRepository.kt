@@ -3,6 +3,8 @@ package com.example.p2pcodec2
 import android.content.SharedPreferences
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
+import java.io.IOException
 
 internal interface BackupFileOperations {
     fun rename(source: File, destination: File): Boolean
@@ -33,6 +35,10 @@ internal class BackupRepository(
 
     fun decode(bytes: ByteArray, secret: ByteArray): BackupSnapshot =
         envelopeDecoder(bytes, secret)
+
+    fun writeExport(output: OutputStream?, envelope: ByteArray) {
+        (output ?: throw IOException("Cannot open backup destination")).use { it.write(envelope) }
+    }
 
     @android.annotation.SuppressLint("ApplySharedPref")
     fun publishAutoBackup(

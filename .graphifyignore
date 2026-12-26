@@ -1,0 +1,39 @@
+# Third-party codec internals: inspect the JNI bridge/CMake boundary first.
+app/src/main/cpp/codec2/
+
+# Build products, dependencies, local tooling state and private configuration.
+.git/
+.gradle/
+.kotlin/
+.idea/
+.omx/
+**/build/
+**/.cxx/
+**/.externalNativeBuild/
+**/node_modules/
+graphify-out/
+local.properties
+**/google-services.json
+**/.env*
+**/*.jks
+**/*.keystore
+app/signing/
+
+# Binary artwork/audio and release history are read only for relevant tasks.
+**/*.png
+**/*.webp
+**/*.jpg
+**/*.jpeg
+**/*.gif
+**/*.ico
+**/*.wav
+**/*.ogg
+**/*.mp3
+**/*.mp4
+**/*.apk
+**/*.jar
+en_Version.txt
+rus_Version.txt
+
+# Curated navigation is maintained beside the generated graph, not indexed into itself.
+PROJECT_MAP.md

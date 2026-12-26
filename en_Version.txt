@@ -162,6 +162,13 @@ New features and fixes:
 - *Call permission results are bound to the exact target, identity lease, and incoming call session.*
 - *Android API 23–25 now uses a compatible PBKDF2 fallback without changing key derivation on newer devices.*
 
+Version v3.2
+
+New features and fixes:
+
+- *The in-app updater now resumes the download automatically after returning from Android's install-permission settings.*
+- *The install-permission flow remains compatible with Android API 23–25 and reports cancellation cleanly.*
+
 Next versions:
 
 - Add a new version chapter below this one.

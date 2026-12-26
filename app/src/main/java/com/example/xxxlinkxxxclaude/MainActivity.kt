@@ -112,6 +112,9 @@ class MainActivity : AppCompatActivity() {
     private var updatePromptDialog: AlertDialog? = null
     private var updateProgressDialog: AlertDialog? = null
     private var updateUiOwner: Any? = null
+    private var installPermissionSettingsOpen = false
+    private var installPermissionOwner: Any? = null
+    private var installPermissionContinuation: CancellableContinuation<Boolean>? = null
     private val turnCredentialProvider by lazy {
         TurnCredentialProvider(TurnCredentialFetcher {
             @Suppress("UNCHECKED_CAST")
@@ -646,6 +649,17 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         activityStarted = true
+        if (installPermissionSettingsOpen) {
+            installPermissionSettingsOpen = false
+            val continuation = installPermissionContinuation
+            installPermissionContinuation = null
+            installPermissionOwner = null
+            if (continuation != null && continuation.isActive) {
+                val allowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                    packageManager.canRequestPackageInstalls()
+                continuation.resume(allowed)
+            }
+        }
         if (!::prefs.isInitialized) return
         applyStartedStateAfterSecureInitialization()
         if (identityNetworkLifecycle.isActive) {
@@ -708,7 +722,7 @@ class MainActivity : AppCompatActivity() {
         NotificationForegroundState.onStopped(this)
         activityStarted = false
         foregroundGeneration++
-        cancelUpdateOperation()
+        if (!installPermissionSettingsOpen) cancelUpdateOperation()
         if (!::prefs.isInitialized) {
             super.onStop()
             return
@@ -6001,25 +6015,43 @@ class MainActivity : AppCompatActivity() {
                 return@suspendCancellableCoroutine
             }
             val decided = java.util.concurrent.atomic.AtomicBoolean(false)
+            installPermissionOwner = owner
+            installPermissionContinuation = continuation
             val finish: (Boolean) -> Unit = { result ->
                 if (decided.compareAndSet(false, true) && continuation.isActive) continuation.resume(result)
             }
             val dialog = AlertDialog.Builder(this)
                 .setTitle("Permission required")
-                .setMessage("Allow installing apps from unknown sources, then check for updates again.")
+                .setMessage("Allow installing apps from unknown sources, then return to X-Link to continue the update.")
                 .setPositiveButton("Open settings") { _, _ ->
                     if (updaterUiAllowed(owner)) {
-                        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                        installPermissionSettingsOpen = true
+                        try {
+                            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                        } catch (error: Exception) {
+                            installPermissionSettingsOpen = false
+                            finish(false)
+                        }
+                    } else {
+                        finish(false)
                     }
-                    finish(false)
                 }
                 .setNegativeButton("Cancel") { _, _ -> finish(false) }
                 .setOnCancelListener { finish(false) }
                 .create()
-            dialog.setOnDismissListener { finish(false) }
+            dialog.setOnDismissListener {
+                if (!installPermissionSettingsOpen) finish(false)
+            }
             updateUiOwner = owner
             updatePromptDialog = dialog
-            continuation.invokeOnCancellation { runOnUiThread { if (updateUiOwner === owner) dialog.dismiss() } }
+            continuation.invokeOnCancellation {
+                installPermissionSettingsOpen = false
+                if (installPermissionContinuation === continuation) {
+                    installPermissionContinuation = null
+                    installPermissionOwner = null
+                }
+                runOnUiThread { if (updateUiOwner === owner) dialog.dismiss() }
+            }
             dialog.show()
         }
     }

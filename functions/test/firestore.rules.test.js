@@ -242,6 +242,29 @@ test("call and transfer state machines reject wrong actors and resurrection", as
   }));
 });
 
+test("video signaling requires participant agreement and keeps media mode immutable", async () => {
+  const alice = harness.claimed(ALICE);
+  const bob = harness.claimed(BOB);
+  const videoCall = doc(alice, "calls/video-agreement");
+
+  await assertSucceeds(setDoc(videoCall, validCall({mediaMode: "video"})));
+  await assertSucceeds(updateDoc(doc(bob, "calls/video-agreement"), {
+    state: "answered", answer: "audio-answer", answerMode: "base",
+    answerSessionId: "call-session-1", answeredAt: serverTimestamp(),
+    answerMediaMode: "audio",
+  }));
+  await assertFails(updateDoc(doc(alice, "calls/video-agreement"), {mediaMode: "audio"}));
+
+  const fullyVideoCall = doc(alice, "calls/video-agreement-both");
+  await assertSucceeds(setDoc(fullyVideoCall, validCall({mediaMode: "video"})));
+  await assertSucceeds(updateDoc(doc(bob, "calls/video-agreement-both"), {
+    state: "answered", answer: "video-answer", answerMode: "base",
+    answerSessionId: "call-session-1", answeredAt: serverTimestamp(),
+    answerMediaMode: "video",
+  }));
+  await assertFails(setDoc(doc(alice, "calls/video-invalid"), validCall({mediaMode: "screen"})));
+});
+
 test("receipts must reference the exact sender and receiver message", async () => {
   await assertFails(setDoc(doc(harness.claimed(BOB), "receipts/missing-message"), {
     from: BOB, to: ALICE, canonicalMessageId: "missing-message",

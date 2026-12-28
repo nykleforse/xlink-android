@@ -78,12 +78,19 @@ service cloud.firestore {
             isNonEmptyString(next.iceRestartAnswer, 327680)))));
     }
 
+    function validCallMediaMode(data, key) {
+      return data.get(key, 'audio') in ['audio', 'video'];
+    }
+
     function validCallTransition(oldData, newData) {
       return (oldData.state == 'ringing' &&
           ((newData.state == 'answered' && localIdClaim() == oldData.calleeId &&
             newData.diff(oldData).affectedKeys().hasOnly([
-              'state', 'answer', 'answerMode', 'answerSessionId', 'answeredAt'
+              'state', 'answer', 'answerMode', 'answerSessionId', 'answeredAt', 'answerMediaMode'
             ]) &&
+            validCallMediaMode(newData, 'answerMediaMode') &&
+            (newData.get('answerMediaMode', 'audio') != 'video' ||
+              oldData.get('mediaMode', 'audio') == 'video') &&
             newData.answerSessionId == oldData.sessionId &&
             isNonEmptyString(newData.answer, 327680) &&
             isNonEmptyString(newData.answerMode, 32) &&
@@ -236,12 +243,14 @@ service cloud.firestore {
           'calleeId',
           'offer',
           'mode',
+          'mediaMode',
           'state',
           'createdAt'
         ]) &&
         callParticipant(request.resource.data) &&
         isNonEmptyString(request.resource.data.sessionId, 128) &&
         isNonEmptyString(request.resource.data.offer, 327680) &&
+        validCallMediaMode(request.resource.data, 'mediaMode') &&
         request.resource.data.mode in ['comfy', 'base', 'Xtream'] &&
         request.resource.data.state == 'ringing' &&
         isServerTime(request.resource.data.createdAt) &&
@@ -253,6 +262,7 @@ service cloud.firestore {
         request.resource.data.sessionId == resource.data.sessionId &&
         request.resource.data.offer == resource.data.offer &&
         request.resource.data.mode == resource.data.mode &&
+        request.resource.data.get('mediaMode', 'audio') == resource.data.get('mediaMode', 'audio') &&
         request.resource.data.createdAt == resource.data.createdAt &&
         request.resource.data.keys().hasOnly([
           'sessionId',
@@ -260,10 +270,12 @@ service cloud.firestore {
           'calleeId',
           'offer',
           'mode',
+          'mediaMode',
           'state',
           'createdAt',
           'answer',
           'answerMode',
+          'answerMediaMode',
           'answerSessionId',
           'answeredAt',
           'endedBy',

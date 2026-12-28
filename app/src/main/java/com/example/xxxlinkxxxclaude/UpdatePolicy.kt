@@ -22,6 +22,11 @@ internal data class ReleaseInfo(
     val manifest: SignedUpdateManifest
 )
 
+internal fun allowedUpdateChannels(kind: UpdateCheckKind): Set<String> = when (kind) {
+    UpdateCheckKind.BETA -> setOf("beta")
+    UpdateCheckKind.STABLE, UpdateCheckKind.AUTO -> setOf("stable")
+}
+
 internal fun parseRelease(json: JSONObject, expectedOwner: String, expectedRepo: String): ReleaseDiscovery {
     val tag = json.getString("tag_name").trim()
     require(tag.matches(Regex("v?[0-9]+(?:\\.[0-9]+){1,3}(?:-[0-9A-Za-z.-]+)?"))) { "Invalid release tag" }

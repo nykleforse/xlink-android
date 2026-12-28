@@ -1,0 +1,18 @@
+<resources>
+    <string name="onboarding_menu">Как пользоваться X-link</string>
+    <string name="onboarding_progress">%1$d из %2$d</string>
+    <string name="onboarding_back">Назад</string>
+    <string name="onboarding_next">Далее</string>
+    <string name="onboarding_skip">Пропустить инструкцию</string>
+    <string name="onboarding_start">Начать пользоваться X-link</string>
+    <string name="onboarding_step_welcome_title">Добро пожаловать в X-link</string>
+    <string name="onboarding_step_welcome_body">X-link — мессенджер для личного общения. Здесь можно обмениваться сообщениями и фото, создавать группы и совершать аудио- и видеозвонки.</string>
+    <string name="onboarding_step_account_title">Создайте аккаунт</string>
+    <string name="onboarding_step_account_body">Выберите фото и пароль. Вместе они создают аккаунт локально. Фото и пароль не покидают это устройство.</string>
+    <string name="onboarding_step_contacts_title">Добавьте контакт</string>
+    <string name="onboarding_step_contacts_body">Откройте меню, чтобы показать свой QR-код или отсканировать чужой. Контакт также можно добавить по его ID.</string>
+    <string name="onboarding_step_chat_title">Общайтесь и звоните</string>
+    <string name="onboarding_step_chat_body">Откройте контакт, чтобы отправить сообщение или фото. Из чата можно начать аудио- или видеозвонок, когда собеседник онлайн.</string>
+    <string name="onboarding_step_security_title">Защитите доступ</string>
+    <string name="onboarding_step_security_body">В меню включите блокировку приложения с PIN-кодом или биометрией. Перед сменой устройства или выходом создайте резервную копию.</string>
+</resources>

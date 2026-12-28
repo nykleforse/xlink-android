@@ -1,4 +1,4 @@
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
     <string name="app_name">X-link</string>
     <string name="missing_firebase_config">Missing Firebase config</string>
     <string name="identity_verification_unavailable_retrying">Identity verification unavailable. Retrying…</string>
@@ -67,10 +67,37 @@
     <string name="outgoing_call">Calling</string>
     <string name="active_call">Connected</string>
     <string name="call_accept">Accept</string>
+    <string name="call_accept_audio">Answer with audio</string>
+    <string name="call_accept_video">Accept video</string>
     <string name="call_decline">Decline</string>
     <string name="call_cancel">Cancel</string>
     <string name="call_end">End</string>
     <string name="call_mic">Mic</string>
     <string name="call_speaker">Speaker</string>
+    <string name="video_call_contact">Start video call</string>
+    <string name="video_call_short">Video</string>
+    <string name="call_camera">Camera</string>
+    <string name="call_camera_off">Camera off</string>
+    <string name="call_switch_camera">Switch camera</string>
+    <string name="local_video">Your video</string>
+    <string name="remote_video">Contact video</string>
+    <string name="call_camera_unavailable">Camera is unavailable. The audio call will continue.</string>
+    <string name="call_camera_permission_required">Camera permission is required for video calls.</string>
     <string name="drawer_your_id">Your ID</string>
+    <string name="onboarding_menu">How to use X-link</string>
+    <string name="onboarding_progress">%1$d of %2$d</string>
+    <string name="onboarding_back">Back</string>
+    <string name="onboarding_next">Next</string>
+    <string name="onboarding_skip">Skip guide</string>
+    <string name="onboarding_start">Start using X-link</string>
+    <string name="onboarding_step_welcome_title">Welcome to X-link</string>
+    <string name="onboarding_step_welcome_body">X-link is a messenger for direct conversations. You can exchange messages and photos, create groups, and make audio or video calls.</string>
+    <string name="onboarding_step_account_title">Create your account</string>
+    <string name="onboarding_step_account_body">Choose a photo and password. Together they create your account locally. Your photo and password do not leave this device.</string>
+    <string name="onboarding_step_contacts_title">Add a contact</string>
+    <string name="onboarding_step_contacts_body">Open the menu to show your QR code or scan someone else’s. You can also add a contact using their ID.</string>
+    <string name="onboarding_step_chat_title">Chat and call</string>
+    <string name="onboarding_step_chat_body">Open a contact to send messages and photos. From a chat you can start an audio or video call when the other person is online.</string>
+    <string name="onboarding_step_security_title">Keep access safe</string>
+    <string name="onboarding_step_security_body">Use the menu to turn on app lock with a PIN or biometrics. Create a backup before changing devices or signing out.</string>
 </resources>

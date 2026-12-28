@@ -8,7 +8,8 @@ internal data class PendingMicRequest(
     val lease: IdentityNetworkLease,
     val targetId: String?,
     val callId: String?,
-    val sessionId: String?
+    val sessionId: String?,
+    val mediaMode: VideoCallMediaMode = VideoCallMediaMode.AUDIO
 )
 
 internal fun PendingMicRequest.matches(

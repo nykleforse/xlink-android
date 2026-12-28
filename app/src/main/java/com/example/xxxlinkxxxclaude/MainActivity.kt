@@ -97,11 +97,20 @@ class MainActivity : AppCompatActivity() {
     private lateinit var peerConnection: PeerConnection
     @Volatile private var callPeerDisposed = true
     private lateinit var peerFactory: PeerConnectionFactory
+    private var eglBase: EglBase? = null
+    private var videoCaptureSession: VideoCaptureSession? = null
+    private var videoRendererController: VideoRendererController? = null
+    private var remoteVideoTrack: VideoTrack? = null
+    private var videoPeerGeneration = 0L
+    private var videoPausedByLifecycle = false
     private var voiceChannel: DataChannel? = null
     private var messageChannel: DataChannel? = null
     private lateinit var codec2: Codec2Bridge
     private lateinit var prefs: android.content.SharedPreferences
+    private val onboardingPreferences by lazy { OnboardingPreferences(this) }
+    private var onboardingDialog: OnboardingDialog? = null
     private var secureInitializationStarted = false
+    private var secureUiInitializationComplete = false
     private var securePrefsUnavailableDialog: AlertDialog? = null
     private var activityStarted = false
     private var foregroundGeneration = 0L
@@ -149,6 +158,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var authUid: String? = null
     @Volatile private var currentCallId: String? = null
     private var pendingIncomingCall: IncomingCall? = null
+    private var currentCallMediaMode = VideoCallMediaMode.AUDIO
 
     @Volatile
     private var recording = false
@@ -480,6 +490,17 @@ class MainActivity : AppCompatActivity() {
         openSecurePrefsAndInitialize()
     }
 
+    private fun showOnboarding(onFinished: () -> Unit = {}) {
+        if (isFinishing || onboardingDialog?.isShowing == true) return
+        onboardingDialog = OnboardingDialog(this) {
+            onboardingDialog = null
+            onFinished()
+        }.also { dialog ->
+            dialog.setOnDismissListener { onboardingDialog = null }
+            dialog.show()
+        }
+    }
+
     private fun openSecurePrefsAndInitialize() {
         when (val result = SecurePrefs.open(this)) {
             is SecurePrefsResult.Open -> {
@@ -512,6 +533,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun initializeAfterSecurePrefs(openPrefs: android.content.SharedPreferences) {
+        prefs = openPrefs
+        val savedId = openPrefs.getString(KEY_LOCAL_ID, null)
+        val savedV1Secret = openPrefs.getString(KEY_PHOTO_ACCOUNT_SECRET, null)
+        val savedV2Secret = openPrefs.getString(KEY_V2_CRYPTO_SECRET, null)
+        val authVersion = openPrefs.getInt(KEY_AUTH_VERSION, 1)
+        val hasExistingAccount = !savedId.isNullOrBlank() &&
+            ((authVersion >= 2 && !savedV2Secret.isNullOrBlank()) || !savedV1Secret.isNullOrBlank())
+
+        // Existing installs must not be surprised by a guide added in a later app version.
+        // A brand-new install has no account data yet, so it gets the guide before Firebase/auth.
+        if (OnboardingVisibilityPolicy.shouldShowAutomatically(
+                onboardingPreferences.isCompleted(), hasExistingAccount
+            )) {
+            showOnboarding { initializeAfterSecurePrefsReady(openPrefs) }
+            return
+        }
+        if (hasExistingAccount && !onboardingPreferences.isCompleted()) {
+            onboardingPreferences.markCompleted()
+        }
+        initializeAfterSecurePrefsReady(openPrefs)
+    }
+
+    private fun initializeAfterSecurePrefsReady(openPrefs: android.content.SharedPreferences) {
         prefs = openPrefs
         initFirebase()
         currentVoiceMode.codec2Mode?.let { codec2 = Codec2Bridge(it) }
@@ -548,6 +592,7 @@ class MainActivity : AppCompatActivity() {
                 showPhotoAuthScreen()
             }
         }
+        secureUiInitializationComplete = true
         if (activityStarted) applyStartedStateAfterSecureInitialization()
     }
 
@@ -658,7 +703,7 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         activityStarted = true
         resumeInstallPermissionIfNeeded()
-        if (!::prefs.isInitialized) return
+        if (!::prefs.isInitialized || !secureUiInitializationComplete) return
         applyStartedStateAfterSecureInitialization()
         if (identityNetworkLifecycle.isActive) {
             if (!publishedMessageKey) publishPublicMessageKey()
@@ -670,12 +715,23 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        if (videoPausedByLifecycle && currentCallMediaMode.includesVideo && callOwnerId() != null &&
+            !isAccountLocked() && hasCameraPermission() && identityNetworkLifecycle.isActive) {
+            videoPausedByLifecycle = false
+            videoCaptureSession?.setEnabled(true)
+            updateVideoControls()
+        }
         resumeInstallPermissionIfNeeded()
         resumeRestoredUpdateIfNeeded()
     }
 
     override fun onPause() {
         activityResumed = false
+        if (currentCallMediaMode.includesVideo && videoCaptureSession?.isEnabled == true) {
+            videoPausedByLifecycle = true
+            videoCaptureSession?.setEnabled(false)
+            updateVideoControls()
+        }
         super.onPause()
     }
 
@@ -1062,6 +1118,10 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+
     private fun hasNotificationPermission(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
@@ -1085,6 +1145,16 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun requestCallPermissions(mode: VideoCallMediaMode) {
+        val missing = buildList {
+            if (!hasRecordAudioPermission()) add(Manifest.permission.RECORD_AUDIO)
+            if (mode.includesVideo && !hasCameraPermission()) add(Manifest.permission.CAMERA)
+        }
+        if (missing.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, missing.toTypedArray(), REQ_CALL_MEDIA)
+        }
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
@@ -1092,6 +1162,35 @@ class MainActivity : AppCompatActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         when (requestCode) {
+            REQ_CALL_MEDIA -> {
+                val action = pendingMicAction
+                val request = pendingMicRequest
+                pendingMicAction = null
+                pendingMicRequest = null
+                val granted = hasRecordAudioPermission() &&
+                    (request?.mediaMode != VideoCallMediaMode.VIDEO || hasCameraPermission())
+                if (!granted) {
+                    binding.status.text = if (request?.mediaMode == VideoCallMediaMode.VIDEO) {
+                        getString(R.string.call_camera_permission_required)
+                    } else "Microphone permission is required for calls"
+                    return
+                }
+                when (action) {
+                    PendingMicAction.OUTGOING_CALL -> {
+                        val target = selectedContactId()
+                        if (request == null || !request.matches(identityNetworkLifecycle, action, target, null, null)) {
+                            binding.status.text = "Call request expired"
+                        } else call(request.mediaMode)
+                    }
+                    PendingMicAction.ACCEPT_INCOMING -> {
+                        val incoming = pendingIncomingCall
+                        if (request == null || incoming == null || !request.matches(
+                                identityNetworkLifecycle, action, null, incoming.callId, incoming.sessionId
+                            )) binding.status.text = "Incoming call expired" else acceptPendingIncoming(request.mediaMode)
+                    }
+                    null -> {}
+                }
+            }
             REQ_RECORD_AUDIO -> {
                 val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
                 val action = pendingMicAction
@@ -1109,7 +1208,7 @@ class MainActivity : AppCompatActivity() {
                                 identityNetworkLifecycle, action, target, null, null
                             )) {
                             binding.status.text = "Call request expired"
-                        } else call()
+                        } else call(request?.mediaMode ?: VideoCallMediaMode.AUDIO)
                     }
                     PendingMicAction.ACCEPT_INCOMING -> {
                         val incoming = pendingIncomingCall
@@ -1117,7 +1216,7 @@ class MainActivity : AppCompatActivity() {
                                 identityNetworkLifecycle, action, null, incoming.callId, incoming.sessionId
                             )) {
                             binding.status.text = "Incoming call expired"
-                        } else acceptPendingIncoming()
+                        } else acceptPendingIncoming(request.mediaMode)
                     }
                     null -> {}
                 }
@@ -1195,9 +1294,20 @@ class MainActivity : AppCompatActivity() {
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(this).createInitializationOptions()
         )
-
+        eglBase = EglBase.create()
+        val encoderFactory = DefaultVideoEncoderFactory(eglBase!!.eglBaseContext, true, true)
+        val decoderFactory = DefaultVideoDecoderFactory(eglBase!!.eglBaseContext)
         peerFactory = PeerConnectionFactory.builder()
+            .setVideoEncoderFactory(encoderFactory)
+            .setVideoDecoderFactory(decoderFactory)
             .createPeerConnectionFactory()
+        videoRendererController = runCatching {
+            VideoRendererController(
+                eglBase!!.eglBaseContext,
+                binding.localVideoRenderer,
+                binding.remoteVideoRenderer
+            )
+        }.onFailure { Log.w(TAG, "video renderer init failed", it) }.getOrNull()
     }
 
     private fun stunIceServers(): List<PeerConnection.IceServer> = listOf(
@@ -1243,6 +1353,7 @@ class MainActivity : AppCompatActivity() {
     ): Boolean {
         val firestore = db
         val rtcConfig = peerIceConfig(turnResult, candidatePoolSize = 4)
+        val peerGeneration = videoPeerGeneration
         var attachedPeer: PeerConnection? = null
 
         val pc = peerFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
@@ -1320,8 +1431,18 @@ class MainActivity : AppCompatActivity() {
             override fun onAddTrack(p0: RtpReceiver?, p1: Array<out MediaStream>?) {
                 if (!identityLeaseIsValid(lease)) return
                 if (callOwner != null && !ownerIsValid(callOwner, callOwnerId())) return
-                (p0?.track() as? org.webrtc.AudioTrack)?.setEnabled(true)
-                Log.d(LOG_TAG, "remote audio track added kind=${p0?.track()?.kind()}")
+                if (peerGeneration != videoPeerGeneration) return
+                val track = p0?.track()
+                (track as? org.webrtc.AudioTrack)?.setEnabled(true)
+                if (track is VideoTrack && currentCallMediaMode.includesVideo) {
+                    runOnUiThread {
+                        if (callOwner == null || !ownerIsValid(callOwner, callOwnerId())) return@runOnUiThread
+                        remoteVideoTrack?.removeSink(binding.remoteVideoRenderer)
+                        remoteVideoTrack = track
+                        videoRendererController?.showRemote(track)
+                        binding.remoteVideoRenderer.visibility = View.VISIBLE
+                    }
+                }
             }
             override fun onRenegotiationNeeded() {}
         }) ?: run {
@@ -1341,6 +1462,30 @@ class MainActivity : AppCompatActivity() {
                 disposeCallPeer()
                 runOnUiThread { Toast.makeText(this, R.string.call_audio_unavailable, Toast.LENGTH_SHORT).show() }
                 return false
+            }
+        }
+
+        if (callOwner != null && currentCallMediaMode.includesVideo) {
+            try {
+                val eglContext = checkNotNull(eglBase?.eglBaseContext) { "WebRTC EGL is unavailable" }
+                val capture = VideoCaptureSession.open(
+                    this,
+                    peerFactory,
+                    eglContext,
+                    onChanged = { updateVideoControls() },
+                    onError = { onVideoCaptureError() }
+                )
+                videoCaptureSession = capture
+                checkNotNull(peerConnection.addTrack(capture.track, listOf("stream-$localId"))) {
+                    "Could not attach WebRTC video"
+                }
+                videoRendererController?.showLocal(capture.track, capture.isFrontFacing)
+                capture.setEnabled(true)
+            } catch (error: Exception) {
+                Log.w(TAG, "Could not attach call video", error)
+                closeVideoResources()
+                currentCallMediaMode = VideoCallMediaMode.AUDIO
+                runOnUiThread { Toast.makeText(this, R.string.call_camera_unavailable, Toast.LENGTH_SHORT).show() }
             }
         }
 
@@ -1375,6 +1520,46 @@ class MainActivity : AppCompatActivity() {
             setupMessageReceiver(mc, lease, callOwner)
         }
         return true
+    }
+
+    private fun onVideoCaptureError() {
+        runOnUiThread {
+            if (currentCallMediaMode.includesVideo) {
+                videoCaptureSession?.setEnabled(false)
+                binding.localVideoRenderer.visibility = View.GONE
+                updateDebugStatus("camera unavailable; audio continues")
+                Toast.makeText(this, R.string.call_camera_unavailable, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun closeVideoResources() {
+        if (::binding.isInitialized) {
+            remoteVideoTrack?.let { runCatching { it.removeSink(binding.remoteVideoRenderer) } }
+        }
+        remoteVideoTrack = null
+        videoCaptureSession?.close()
+        videoCaptureSession = null
+        videoRendererController?.showLocal(null, false)
+        videoRendererController?.showRemote(null)
+        if (::binding.isInitialized) {
+            binding.localVideoRenderer.visibility = View.GONE
+            binding.remoteVideoRenderer.visibility = View.GONE
+        }
+    }
+
+    private fun updateVideoControls() {
+        if (!::binding.isInitialized) return
+        val active = currentCallMediaMode.includesVideo && videoCaptureSession != null
+        binding.localVideoRenderer.visibility = if (active && videoCaptureSession?.isEnabled == true) View.VISIBLE else View.GONE
+        binding.btnToggleCamera.visibility = if (active) View.VISIBLE else View.GONE
+        binding.btnSwitchCamera.visibility = if (active) View.VISIBLE else View.GONE
+        binding.btnToggleCamera.text = if (videoCaptureSession?.isEnabled == true) {
+            getString(R.string.call_camera)
+        } else {
+            getString(R.string.call_camera_off)
+        }
+        binding.btnSwitchCamera.isEnabled = videoCaptureSession?.canSwitch == true
     }
 
     private fun createPhotoPeerConnection(
@@ -1477,6 +1662,14 @@ class MainActivity : AppCompatActivity() {
             binding.drawerLayout.closeDrawer(GravityCompat.START)
             showNewGroupDialog()
         }
+        binding.btnOpenOnboarding.setOnClickListener {
+            binding.drawerLayout.closeDrawer(GravityCompat.START)
+            if (binding.incomingCallScreen.visibility == View.VISIBLE ||
+                binding.outgoingCallScreen.visibility == View.VISIBLE ||
+                binding.activeCallScreen.visibility == View.VISIBLE
+            ) return@setOnClickListener
+            showOnboarding()
+        }
         // Live chat-list filter.
         binding.chatListSearchInput.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -1499,13 +1692,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnCall.setOnClickListener {
-            call()
+            call(VideoCallMediaMode.AUDIO)
         }
+        binding.btnVideoCall.setOnClickListener { call(VideoCallMediaMode.VIDEO) }
         binding.btnAccept.setOnClickListener {
             accept()
         }
         binding.btnAcceptIncoming.setOnClickListener {
             acceptPendingIncoming()
+        }
+        binding.btnAcceptIncomingVideo.setOnClickListener {
+            acceptPendingIncoming(VideoCallMediaMode.VIDEO)
         }
         binding.btnDeclineIncoming.setOnClickListener {
             declinePendingIncoming()
@@ -1513,6 +1710,15 @@ class MainActivity : AppCompatActivity() {
         binding.btnCancelOutgoingCall.setOnClickListener { disconnectCall() }
         binding.btnDisconnect.setOnClickListener { disconnectCall() }
         binding.btnEndActiveCall.setOnClickListener { disconnectCall() }
+        binding.btnToggleCamera.setOnClickListener {
+            videoCaptureSession?.let { session ->
+                session.setEnabled(!session.isEnabled)
+                updateVideoControls()
+            }
+        }
+        binding.btnSwitchCamera.setOnClickListener {
+            videoCaptureSession?.switchCamera()
+        }
         binding.btnMuteMic.setOnClickListener {
             micMuted = !micMuted
             localWebRtcAudioTrack?.setEnabled(!micMuted)
@@ -2347,9 +2553,11 @@ class MainActivity : AppCompatActivity() {
             // Hide add-contact pill + call button for groups (no 1:1 call).
             binding.btnBannerAddContact.visibility = View.GONE
             binding.btnCall.visibility = View.GONE
+            binding.btnVideoCall.visibility = View.GONE
         } else {
             binding.chatTitle.text = contactName(id)
             binding.btnCall.visibility = View.VISIBLE
+            binding.btnVideoCall.visibility = View.VISIBLE
             updateAddContactBanner(id)
             loadPeerFingerprint(id)
         }
@@ -2436,6 +2644,7 @@ class MainActivity : AppCompatActivity() {
         binding.activeCallStatus.text = if (recording) "Connected" else "Connecting"
         if (callStartedAtMs == 0L) binding.callTimer.text = "00:00"
         updateActiveCallButtons()
+        updateVideoControls()
     }
 
     private fun showOutgoingCallScreen(secondsLeft: Int = CALL_SETUP_TIMEOUT_SECONDS) {
@@ -2469,6 +2678,7 @@ class MainActivity : AppCompatActivity() {
         }
         binding.btnMuteMic.text = if (micMuted) "Mic off" else "Mic"
         binding.btnToggleSpeaker.text = if (speakerEnabled) "Speaker" else "Phone"
+        updateVideoControls()
     }
 
     private fun createNotificationChannel() {
@@ -2668,17 +2878,20 @@ class MainActivity : AppCompatActivity() {
         updateDebugStatus("mode=${currentVoiceMode.label}")
     }
 
-    private fun call() = ioScope.launch {
+    private fun call(mediaMode: VideoCallMediaMode = VideoCallMediaMode.AUDIO) = ioScope.launch {
+        currentCallMediaMode = mediaMode
         if (!identityReadyForSend()) return@launch
         val lease = captureIdentityLease() ?: return@launch
-        if (!hasRecordAudioPermission()) {
+        if (!hasRecordAudioPermission() || (mediaMode.includesVideo && !hasCameraPermission())) {
             pendingMicAction = PendingMicAction.OUTGOING_CALL
             pendingMicRequest = PendingMicRequest(
-                PendingMicAction.OUTGOING_CALL, lease, selectedContactId(), null, null
+                PendingMicAction.OUTGOING_CALL, lease, selectedContactId(), null, null, mediaMode
             )
             runOnUiThread {
-                binding.status.text = "Allow microphone to start a call"
-                requestRecordAudioPermission()
+                binding.status.text = if (mediaMode.includesVideo) {
+                    "Allow camera and microphone to start a video call"
+                } else "Allow microphone to start a call"
+                requestCallPermissions(mediaMode)
             }
             return@launch
         }
@@ -2740,7 +2953,8 @@ class MainActivity : AppCompatActivity() {
                                 calleeId = targetId,
                                 offer = description.description,
                                 mode = currentVoiceMode.label,
-                                createdAt = com.google.firebase.firestore.FieldValue.serverTimestamp()
+                                createdAt = com.google.firebase.firestore.FieldValue.serverTimestamp(),
+                                mediaMode = currentCallMediaMode
                             )
                         ).addOnSuccessListener {
                             if (!ownerIsValid(owner, callOwnerId())) return@addOnSuccessListener
@@ -2858,8 +3072,12 @@ class MainActivity : AppCompatActivity() {
                     sessionId = document.getString("sessionId") ?: return@addSnapshotListener,
                     callerId = document.getString("callerId") ?: return@addSnapshotListener,
                     offer = document.getString("offer") ?: return@addSnapshotListener,
-                    mode = VoiceMode.fromLabel(document.getString("mode"))
+                    mode = VoiceMode.fromLabel(document.getString("mode")),
+                    mediaMode = VideoCallMediaMode.fromWireValue(document.getString("mediaMode"))
                 )
+                if (currentCallId != null || currentSessionId != null || callOwnerId() != null) {
+                    return@addSnapshotListener
+                }
                 pendingIncomingCall = incoming
                 runOnUiThread {
                     if (identityLeaseIsValid(lease)) showIncomingCall(incoming)
@@ -2880,6 +3098,12 @@ class MainActivity : AppCompatActivity() {
         binding.incomingCallScreen.visibility = View.VISIBLE
         binding.status.text = "Incoming call from $callerName"
         binding.chatStatus.text = "Incoming call from $callerName"
+        binding.btnAcceptIncoming.text = if (incoming.mediaMode.includesVideo) {
+            getString(R.string.call_accept_audio)
+        } else {
+            getString(R.string.call_accept)
+        }
+        binding.btnAcceptIncomingVideo.visibility = if (incoming.mediaMode.includesVideo) View.VISIBLE else View.GONE
         notifyIncomingCall(incoming)
         // notifyIncomingCall early-returns when appInForeground, so the channel
         // sound never plays. Drive our own ringtone+vibrate while the incoming
@@ -2887,25 +3111,30 @@ class MainActivity : AppCompatActivity() {
         startIncomingRing()
     }
 
-    private fun acceptPendingIncoming() {
-        if (!hasRecordAudioPermission()) {
+    private fun acceptPendingIncoming(requestedMode: VideoCallMediaMode? = null) {
+        val incoming = pendingIncomingCall
+        val incomingMode = requestedMode ?: incoming?.mediaMode ?: VideoCallMediaMode.AUDIO
+        if (!hasRecordAudioPermission() || (incomingMode.includesVideo && !hasCameraPermission())) {
             pendingMicAction = PendingMicAction.ACCEPT_INCOMING
-            val incoming = pendingIncomingCall
             pendingMicRequest = incoming?.let {
                 val lease = captureIdentityLease()
                 lease?.let { current ->
-                    PendingMicRequest(PendingMicAction.ACCEPT_INCOMING, current, null, it.callId, it.sessionId)
+                    PendingMicRequest(
+                        PendingMicAction.ACCEPT_INCOMING, current, null, it.callId, it.sessionId, incomingMode
+                    )
                 }
             }
-            binding.status.text = "Allow microphone to answer the call"
-            requestRecordAudioPermission()
+            binding.status.text = if (incomingMode.includesVideo) {
+                "Allow camera and microphone to answer the video call"
+            } else "Allow microphone to answer the call"
+            requestCallPermissions(incomingMode)
             return
         }
-        val incoming = pendingIncomingCall ?: run {
+        val acceptedIncoming = incoming?.copy(mediaMode = incomingMode) ?: run {
             binding.status.text = "No incoming call"
             return
         }
-        acceptIncoming(incoming)
+        acceptIncoming(acceptedIncoming)
     }
 
     private fun acceptIncomingDocument(document: DocumentSnapshot) {
@@ -2914,7 +3143,8 @@ class MainActivity : AppCompatActivity() {
             sessionId = document.getString("sessionId") ?: return,
             callerId = document.getString("callerId") ?: return,
             offer = document.getString("offer") ?: return,
-            mode = VoiceMode.fromLabel(document.getString("mode"))
+            mode = VoiceMode.fromLabel(document.getString("mode")),
+            mediaMode = VideoCallMediaMode.fromWireValue(document.getString("mediaMode"))
         )
         pendingIncomingCall = null
         acceptIncoming(incoming)
@@ -2952,6 +3182,7 @@ class MainActivity : AppCompatActivity() {
         dismissedIncomingSessions += incoming.sessionId
         removeListeners()
         remoteId = incoming.callerId
+        currentCallMediaMode = incoming.mediaMode
         if (incoming.mode != currentVoiceMode && !recording) {
             releaseSharedCodec()
             currentVoiceMode = incoming.mode
@@ -3008,7 +3239,8 @@ class MainActivity : AppCompatActivity() {
                                         sessionId = incoming.sessionId,
                                         answer = description.description,
                                         mode = currentVoiceMode.label,
-                                        answeredAt = com.google.firebase.firestore.FieldValue.serverTimestamp()
+                                        answeredAt = com.google.firebase.firestore.FieldValue.serverTimestamp(),
+                                        answerMediaMode = currentCallMediaMode
                                     )
                                 ).addOnFailureListener { error ->
                                     if (!ownerIsValid(owner, callOwnerId())) return@addOnFailureListener
@@ -3095,6 +3327,11 @@ class MainActivity : AppCompatActivity() {
                 if (answerSessionId != currentSessionId) return@addSnapshotListener
                 if (answerProcessed) return@addSnapshotListener
                 answerProcessed = true
+                currentCallMediaMode = SignalingDocuments.negotiatedMediaMode(
+                    currentCallMediaMode,
+                    snap.getString("answerMediaMode")
+                )
+                if (!currentCallMediaMode.includesVideo) closeVideoResources()
                 peerConnection.setRemoteDescription(object : CallSetupSdpObserver(
                     { ownerIsValid(callbackOwner, callOwnerId()) }, { failCallSetup(callbackOwner) }
                 ) {
@@ -5889,38 +6126,32 @@ class MainActivity : AppCompatActivity() {
         val body = UpdateDownloader.fetchGitHubReleaseJson(GITHUB_API, GITHUB_OWNER, GITHUB_REPO)
         return verifiedRelease(
             parseRelease(org.json.JSONObject(body.toString(Charsets.UTF_8)), GITHUB_OWNER, GITHUB_REPO),
-            setOf("stable")
+            allowedUpdateChannels(UpdateCheckKind.STABLE)
         )
     }
 
-    /**
-     * Fetch latest prerelease (beta) from the releases list.
-     * Returns null if none found or repo not configured.
-     */
+    /** Fetch only the beta update line from the releases list. */
     private fun fetchLatestPrerelease(): ReleaseInfo? {
         if (GITHUB_OWNER.isBlank() || GITHUB_REPO.isBlank()) return null
         val listUrl = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases?per_page=20"
         return run {
             val body = UpdateDownloader.fetchGitHubReleaseJson(listUrl, GITHUB_OWNER, GITHUB_REPO)
             val arr = org.json.JSONArray(body.toString(Charsets.UTF_8))
-            // "Check beta" returns whichever release has the highest semantic
-            // version, prerelease or stable. Without including stables, a beta
-            // user installed on 1.14.23-beta would never see the 1.15.x stable
-            // line via the beta button. The "Check for updates" stable button
-            // still uses /releases/latest which excludes prereleases — so the
-            // two buttons remain semantically distinct.
-            var best: ReleaseDiscovery? = null
+            var best: ReleaseInfo? = null
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
                 if (obj.optBoolean("draft", false)) continue
                 val candidate = runCatching {
                     parseRelease(obj, GITHUB_OWNER, GITHUB_REPO)
                 }.getOrNull() ?: continue
-                if (best == null || isNewerVersion(candidate.tagName, best.tagName)) {
-                    best = candidate
+                val beta = runCatching {
+                    verifiedRelease(candidate, allowedUpdateChannels(UpdateCheckKind.BETA))
+                }.getOrNull() ?: continue
+                if (best == null || isNewerVersion(beta.tagName, best.tagName)) {
+                    best = beta
                 }
             }
-            best?.let { verifiedRelease(it, setOf("stable", "beta")) }
+            best
         }
     }
 
@@ -8136,6 +8367,7 @@ class MainActivity : AppCompatActivity() {
     private fun disposeCallPeer() {
         if (callPeerDisposed) return
         callPeerDisposed = true
+        closeVideoResources()
         val voice = voiceChannel
         val messages = messageChannel
         voiceChannel = null
@@ -8154,6 +8386,9 @@ class MainActivity : AppCompatActivity() {
         operationCallId: String? = null,
         operationSessionId: String? = null
     ): Boolean {
+        videoPeerGeneration++
+        videoPausedByLifecycle = false
+        closeVideoResources()
         callIceRenewal?.close()
         callIceRenewal = null
         cancelCallTimeout()
@@ -8289,6 +8524,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         authAttempt.reset()
+        onboardingDialog?.dismiss()
+        onboardingDialog = null
         NotificationForegroundState.onStopped(this)
         // Revoke callback capabilities before any listener/native cleanup.
         deactivateIdentityNetwork()
@@ -8327,6 +8564,12 @@ class MainActivity : AppCompatActivity() {
         runCatching {
             if (::peerFactory.isInitialized) peerFactory.dispose()
         }.onFailure { Log.w(TAG, "peerFactory dispose error: ${it.message}") }
+        runCatching { videoRendererController?.close() }
+            .onFailure { Log.w(TAG, "video renderer dispose error: ${it.message}") }
+        videoRendererController = null
+        runCatching { eglBase?.release() }
+            .onFailure { Log.w(TAG, "WebRTC EGL dispose error: ${it.message}") }
+        eglBase = null
     }
 
     companion object {
@@ -8336,6 +8579,7 @@ class MainActivity : AppCompatActivity() {
         private val PROCESS_UPDATE_JOB_GATE = UpdateJobGate()
         private const val REQ_RECORD_AUDIO = 1001
         private const val REQ_POST_NOTIFICATIONS = 1002
+        private const val REQ_CALL_MEDIA = 1003
         private const val MESSAGE_POLL_MS = 5_000L
         private const val CLOUD_MESSAGE_SYNC_PAGE_SIZE = 50
         private const val CALL_SETUP_TIMEOUT_SECONDS = 30
@@ -8470,7 +8714,8 @@ class MainActivity : AppCompatActivity() {
         val sessionId: String,
         val callerId: String,
         val offer: String,
-        val mode: VoiceMode
+        val mode: VoiceMode,
+        val mediaMode: VideoCallMediaMode = VideoCallMediaMode.AUDIO
     )
 
     private data class EncryptedMessage(

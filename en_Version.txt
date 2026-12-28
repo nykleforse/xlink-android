@@ -178,6 +178,18 @@ New features and fixes:
 - *Android API 23 uses the platform Package Installer session path for verified APK installation.*
 - *Failures to open install-permission settings now report a visible error and clean up the pending operation.*
 
+Version v3.2.2-beta
+
+New features and fixes:
+
+- *Video calls now support local and remote camera video through the existing WebRTC peer connection.*
+- *Users can mute the microphone, disable or switch the camera, and end video calls cleanly.*
+- *Incoming video calls explicitly offer audio-only answering or video acceptance.*
+- *Camera and microphone permission failures, unavailable devices, lifecycle pauses, and stale callbacks are handled without leaking media resources.*
+- *Firestore signaling validates video media-mode agreement and keeps the offer mode immutable.*
+- *New installations show a five-step onboarding guide with skip, back, next, and finish controls before account setup.*
+- *Signed-in users can reopen the onboarding guide from the account menu; its installation-level state survives logout.*
+
 Next versions:
 
 - Add a new version chapter below this one.

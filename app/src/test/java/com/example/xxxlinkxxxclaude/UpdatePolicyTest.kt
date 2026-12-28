@@ -9,6 +9,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UpdatePolicyTest {
+    @Test fun updateButtonsUseSeparateReleaseChannels() {
+        assertEquals(setOf("stable"), allowedUpdateChannels(UpdateCheckKind.STABLE))
+        assertEquals(setOf("stable"), allowedUpdateChannels(UpdateCheckKind.AUTO))
+        assertEquals(setOf("beta"), allowedUpdateChannels(UpdateCheckKind.BETA))
+    }
+
     @Test fun releaseDiscoveryRequiresExactManifestSignatureAndTrustedRepoAssets() {
         val release = JSONObject().put("tag_name", "v2.0.5-beta").put("body", "notes").put(
             "assets", JSONArray()

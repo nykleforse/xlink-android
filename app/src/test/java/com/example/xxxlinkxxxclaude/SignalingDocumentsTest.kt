@@ -111,4 +111,35 @@ class SignalingDocumentsTest {
         assertTrue(document["sdpMLineIndex"] is Int)
         assertEquals("candidate-sdp", document["candidate"])
     }
+
+    @Test
+    fun videoCallAddsOnlyOptionalMediaFieldsAndNegotiatesOnlyWhenBothSidesAgree() {
+        val offer = SignalingDocuments.callOffer(
+            sessionId = "caller-video-1",
+            callerId = "CALLER",
+            calleeId = "CALLEE",
+            offer = "video-offer-sdp",
+            mode = "comfy",
+            createdAt = 4_567L,
+            mediaMode = VideoCallMediaMode.VIDEO
+        )
+        val answer = SignalingDocuments.callAnswer(
+            sessionId = "caller-video-1",
+            answer = "video-answer-sdp",
+            mode = "comfy",
+            answeredAt = 5_678L,
+            answerMediaMode = VideoCallMediaMode.VIDEO
+        )
+
+        assertEquals("video", offer["mediaMode"])
+        assertEquals("video", answer["answerMediaMode"])
+        assertEquals(
+            VideoCallMediaMode.VIDEO,
+            SignalingDocuments.negotiatedMediaMode(VideoCallMediaMode.VIDEO, "video")
+        )
+        assertEquals(
+            VideoCallMediaMode.AUDIO,
+            SignalingDocuments.negotiatedMediaMode(VideoCallMediaMode.VIDEO, null)
+        )
+    }
 }

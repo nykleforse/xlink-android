@@ -7,29 +7,40 @@ internal object SignalingDocuments {
         calleeId: String,
         offer: String,
         mode: String,
-        createdAt: Any
-    ): Map<String, Any> = mapOf(
-        "sessionId" to sessionId,
-        "callerId" to callerId,
-        "calleeId" to calleeId,
-        "offer" to offer,
-        "mode" to mode,
-        "state" to "ringing",
-        "createdAt" to createdAt
-    )
+        createdAt: Any,
+        mediaMode: VideoCallMediaMode? = null
+    ): Map<String, Any> = buildMap {
+        put("sessionId", sessionId)
+        put("callerId", callerId)
+        put("calleeId", calleeId)
+        put("offer", offer)
+        put("mode", mode)
+        put("state", "ringing")
+        put("createdAt", createdAt)
+        mediaMode?.let { put("mediaMode", it.wireValue) }
+    }
 
     internal fun callAnswer(
         sessionId: String,
         answer: String,
         mode: String,
-        answeredAt: Any
-    ): Map<String, Any> = mapOf(
-        "answerSessionId" to sessionId,
-        "answer" to answer,
-        "answerMode" to mode,
-        "state" to "answered",
-        "answeredAt" to answeredAt
-    )
+        answeredAt: Any,
+        answerMediaMode: VideoCallMediaMode? = null
+    ): Map<String, Any> = buildMap {
+        put("answerSessionId", sessionId)
+        put("answer", answer)
+        put("answerMode", mode)
+        put("state", "answered")
+        put("answeredAt", answeredAt)
+        answerMediaMode?.let { put("answerMediaMode", it.wireValue) }
+    }
+
+    fun negotiatedMediaMode(offer: VideoCallMediaMode, answerMediaMode: String?): VideoCallMediaMode =
+        if (offer.includesVideo && VideoCallMediaMode.fromWireValue(answerMediaMode).includesVideo) {
+            VideoCallMediaMode.VIDEO
+        } else {
+            VideoCallMediaMode.AUDIO
+        }
 
     internal fun callCandidate(
         sessionId: String,

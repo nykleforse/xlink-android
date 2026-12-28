@@ -169,6 +169,15 @@ New features and fixes:
 - *The in-app updater now resumes the download automatically after returning from Android's install-permission settings.*
 - *The install-permission flow remains compatible with Android API 23–25 and reports cancellation cleanly.*
 
+Version v3.2.1
+
+New features and fixes:
+
+- *The updater now resumes permission handling through the full Activity resume lifecycle without leaving a stale update operation behind.*
+- *Pending updater intent is restored safely after Activity recreation, while APK metadata and old callbacks are never reused.*
+- *Android API 23 uses the platform Package Installer session path for verified APK installation.*
+- *Failures to open install-permission settings now report a visible error and clean up the pending operation.*
+
 Next versions:
 
 - Add a new version chapter below this one.

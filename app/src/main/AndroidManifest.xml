@@ -58,6 +58,10 @@
             android:exported="false"
             android:foregroundServiceType="microphone"/>
 
+        <receiver
+            android:name="com.example.p2pcodec2.UpdateInstallResultReceiver"
+            android:exported="false"/>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

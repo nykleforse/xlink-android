@@ -35,6 +35,9 @@ internal class UpdateJobGate {
     fun isOwner(owner: Any): Boolean = activeOwner === owner
 
     @Synchronized
+    fun isBusy(): Boolean = activeOwner != null
+
+    @Synchronized
     fun kind(owner: Any): UpdateCheckKind? = if (activeOwner === owner) activeKind else null
 
     @Synchronized

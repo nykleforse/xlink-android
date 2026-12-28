@@ -11,6 +11,7 @@ import android.content.BroadcastReceiver
 import android.content.IntentFilter
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.PackageInstaller
 import android.media.*
 import android.media.AudioTrack
 import android.net.Uri
@@ -77,6 +78,7 @@ import androidx.core.view.GravityCompat
 import androidx.core.widget.doAfterTextChanged
 import androidx.drawerlayout.widget.DrawerLayout
 import java.io.File
+import java.io.FileInputStream
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -103,6 +105,7 @@ class MainActivity : AppCompatActivity() {
     private var securePrefsUnavailableDialog: AlertDialog? = null
     private var activityStarted = false
     private var foregroundGeneration = 0L
+    private var activityResumed = false
     private val identityKeyDeriver: IdentityKeyDeriver = LegacyIdentityKeyDeriver()
     private val backupRepository = BackupRepository()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -115,6 +118,8 @@ class MainActivity : AppCompatActivity() {
     private var installPermissionSettingsOpen = false
     private var installPermissionOwner: Any? = null
     private var installPermissionContinuation: CancellableContinuation<Boolean>? = null
+    private var restoredUpdateKind: UpdateCheckKind? = null
+    private var restoredUpdateRetryJob: Job? = null
     private val turnCredentialProvider by lazy {
         TurnCredentialProvider(TurnCredentialFetcher {
             @Suppress("UNCHECKED_CAST")
@@ -451,6 +456,9 @@ class MainActivity : AppCompatActivity() {
             pendingNotification.restore(PendingNotificationNavigation.Snapshot(
                 it.getString(STATE_PENDING_CHAT), it.getString(STATE_PENDING_MESSAGE)
             ))
+            restoredUpdateKind = it.getString(STATE_PENDING_UPDATE_KIND)?.let { value ->
+                runCatching { UpdateCheckKind.valueOf(value) }.getOrNull()
+            }
         }
         captureNotificationNavigation(intent)
 
@@ -649,17 +657,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         activityStarted = true
-        if (installPermissionSettingsOpen) {
-            installPermissionSettingsOpen = false
-            val continuation = installPermissionContinuation
-            installPermissionContinuation = null
-            installPermissionOwner = null
-            if (continuation != null && continuation.isActive) {
-                val allowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
-                    packageManager.canRequestPackageInstalls()
-                continuation.resume(allowed)
-            }
-        }
+        resumeInstallPermissionIfNeeded()
         if (!::prefs.isInitialized) return
         applyStartedStateAfterSecureInitialization()
         if (identityNetworkLifecycle.isActive) {
@@ -667,6 +665,54 @@ class MainActivity : AppCompatActivity() {
             syncFcmRegistrationToken()
             requestCloudMessageSync(captureIdentityLease())
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activityResumed = true
+        resumeInstallPermissionIfNeeded()
+        resumeRestoredUpdateIfNeeded()
+    }
+
+    override fun onPause() {
+        activityResumed = false
+        super.onPause()
+    }
+
+    private fun resumeInstallPermissionIfNeeded() {
+        val owner = installPermissionOwner
+        val continuation = installPermissionContinuation
+        if (!UpdateInstallPolicy.shouldResumeAfterSettings(
+                settingsOpen = installPermissionSettingsOpen,
+                activityResumed = activityResumed,
+                ownerActive = owner != null && updateJobGate.isOwner(owner),
+                continuationActive = continuation?.isActive == true
+            )
+        ) return
+        val activeContinuation = continuation ?: return
+
+        installPermissionSettingsOpen = false
+        installPermissionOwner = null
+        installPermissionContinuation = null
+        val allowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            packageManager.canRequestPackageInstalls()
+        activeContinuation.resume(allowed)
+    }
+
+    private fun resumeRestoredUpdateIfNeeded() {
+        val kind = restoredUpdateKind ?: return
+        if (!activityResumed) return
+        if (updateJob != null || updateJobGate.isBusy()) {
+            if (restoredUpdateRetryJob == null) {
+                restoredUpdateRetryJob = ioScope.launch(Dispatchers.Main) {
+                    delay(250)
+                    restoredUpdateRetryJob = null
+                    if (activityResumed) resumeRestoredUpdateIfNeeded()
+                }
+            }
+            return
+        }
+        startUpdateOperation(kind, fromUser = true)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -684,6 +730,12 @@ class MainActivity : AppCompatActivity() {
         val pending = pendingNotification.snapshot()
         outState.putString(STATE_PENDING_CHAT, pending.chatId)
         outState.putString(STATE_PENDING_MESSAGE, pending.messageId)
+        val pendingUpdateKind = if (installPermissionSettingsOpen) {
+            installPermissionOwner?.let { updateJobGate.kind(it)?.name } ?: restoredUpdateKind?.name
+        } else {
+            restoredUpdateKind?.name
+        }
+        outState.putString(STATE_PENDING_UPDATE_KIND, pendingUpdateKind)
         super.onSaveInstanceState(outState)
     }
 
@@ -5969,6 +6021,7 @@ class MainActivity : AppCompatActivity() {
                 withContext(NonCancellable + Dispatchers.Main) { dismissUpdaterDialogs(owner) }
                 if (updateJobGate.release(owner) && updateJob === currentCoroutineContext()[Job]) {
                     updateJob = null
+                    if (restoredUpdateKind == kind) restoredUpdateKind = null
                 }
             }
         }
@@ -6017,8 +6070,17 @@ class MainActivity : AppCompatActivity() {
             val decided = java.util.concurrent.atomic.AtomicBoolean(false)
             installPermissionOwner = owner
             installPermissionContinuation = continuation
+            fun clearPermissionWait() {
+                if (installPermissionContinuation !== continuation) return
+                installPermissionSettingsOpen = false
+                installPermissionContinuation = null
+                installPermissionOwner = null
+            }
             val finish: (Boolean) -> Unit = { result ->
-                if (decided.compareAndSet(false, true) && continuation.isActive) continuation.resume(result)
+                if (decided.compareAndSet(false, true)) {
+                    if (!result || !installPermissionSettingsOpen) clearPermissionWait()
+                    if (continuation.isActive) continuation.resume(result)
+                }
             }
             val dialog = AlertDialog.Builder(this)
                 .setTitle("Permission required")
@@ -6029,7 +6091,8 @@ class MainActivity : AppCompatActivity() {
                         try {
                             startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
                         } catch (error: Exception) {
-                            installPermissionSettingsOpen = false
+                            Log.w(TAG, "Unable to open install permission settings", error)
+                            Toast.makeText(this@MainActivity, "Could not open install permission settings", Toast.LENGTH_LONG).show()
                             finish(false)
                         }
                     } else {
@@ -6045,8 +6108,8 @@ class MainActivity : AppCompatActivity() {
             updateUiOwner = owner
             updatePromptDialog = dialog
             continuation.invokeOnCancellation {
-                installPermissionSettingsOpen = false
                 if (installPermissionContinuation === continuation) {
+                    installPermissionSettingsOpen = false
                     installPermissionContinuation = null
                     installPermissionOwner = null
                 }
@@ -6100,7 +6163,11 @@ class MainActivity : AppCompatActivity() {
         updateUiOwner = null
     }
 
-    private fun triggerInstall(apkFile: File) {
+    private suspend fun triggerInstall(apkFile: File) {
+        if (UpdateInstallPolicy.usePackageInstallerSession(Build.VERSION.SDK_INT)) {
+            withContext(Dispatchers.IO) { triggerInstallWithPackageInstallerSession(apkFile) }
+            return
+        }
         val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
@@ -6108,6 +6175,46 @@ class MainActivity : AppCompatActivity() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         startActivity(intent)
+    }
+
+    private suspend fun triggerInstallWithPackageInstallerSession(apkFile: File) {
+        var session: PackageInstaller.Session? = null
+        var sessionId: Int? = null
+        try {
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                setAppPackageName(packageName)
+            }
+            val createdSessionId = packageManager.packageInstaller.createSession(params)
+            sessionId = createdSessionId
+            val openedSession = packageManager.packageInstaller.openSession(createdSessionId)
+            session = openedSession
+            openedSession.openWrite("base.apk", 0, apkFile.length()).use { output ->
+                FileInputStream(apkFile).use { input -> input.copyTo(output) }
+                openedSession.fsync(output)
+            }
+            currentCoroutineContext().ensureActive()
+            val callback = Intent(this, UpdateInstallResultReceiver::class.java)
+            currentCoroutineContext().ensureActive()
+            val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            val callbackIntent = PendingIntent.getBroadcast(this, createdSessionId, callback, pendingFlags)
+            currentCoroutineContext().ensureActive()
+            openedSession.commit(callbackIntent.intentSender)
+        } catch (error: CancellationException) {
+            runCatching { session?.abandon() }
+            throw error
+        } catch (error: Exception) {
+            Log.e(TAG, "Package installer session failed", error)
+            runOnUiThread {
+                Toast.makeText(this, "Could not start the installer", Toast.LENGTH_LONG).show()
+            }
+            runCatching { session?.abandon() }
+            if (session == null) sessionId?.let { id ->
+                runCatching { packageManager.packageInstaller.abandonSession(id) }
+            }
+        } finally {
+            session?.close()
+        }
     }
 
     // ─── End In-app update ───────────────────────────────────────────────────
@@ -8225,6 +8332,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val STATE_PENDING_CHAT = "pending_notification_chat"
         private const val STATE_PENDING_MESSAGE = "pending_notification_message"
+        private const val STATE_PENDING_UPDATE_KIND = "pending_update_kind"
         private val PROCESS_UPDATE_JOB_GATE = UpdateJobGate()
         private const val REQ_RECORD_AUDIO = 1001
         private const val REQ_POST_NOTIFICATIONS = 1002

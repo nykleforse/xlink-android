@@ -10,8 +10,11 @@ class UpdateJobGateTest {
         val stable = Any()
         val beta = Any()
         assertTrue(gate.tryAcquire(stable, UpdateCheckKind.STABLE))
+        assertTrue(gate.isBusy())
         assertTrue(gate.kind(stable) == UpdateCheckKind.STABLE)
         assertFalse(gate.tryAcquire(beta, UpdateCheckKind.BETA))
+        assertTrue(gate.release(stable))
+        assertFalse(gate.isBusy())
     }
 
     @Test fun staleCompletionCannotClearRestartedOperation() {

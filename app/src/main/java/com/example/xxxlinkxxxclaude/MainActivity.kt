@@ -440,6 +440,10 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.GetContent()
     ) { uri ->
         uri?.let { photoUri ->
+            if (::prefs.isInitialized && prefs.getBoolean(KEY_RECOVERY_PENDING, false)) {
+                promptRecoveryPassword(photoUri)
+                return@let
+            }
             val restoreUri = pendingRestoreUri ?: return@let
             pendingRestoreUri = null
             ioScope.launch {
@@ -557,19 +561,28 @@ class MainActivity : AppCompatActivity() {
 
     private fun initializeAfterSecurePrefsReady(openPrefs: android.content.SharedPreferences) {
         prefs = openPrefs
-        initFirebase()
-        currentVoiceMode.codec2Mode?.let { codec2 = Codec2Bridge(it) }
         binding.btnChooseAuthPhoto.setOnClickListener {
             photoAuthPicker.launch("image/*")
         }
         binding.btnLoginWithPassword.setOnClickListener { loginWithPhotoAndPassword() }
         binding.btnUnlock.setOnClickListener { attemptPinUnlock(binding.pinInput.text.toString()) }
         binding.btnUseBiometric.setOnClickListener { showBiometricPrompt() }
+        binding.btnRecoverData.setOnClickListener { startRecoveryRestore() }
         binding.authPasswordInput.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: android.text.Editable?) { updateLoginButtonEnabled() }
         })
+
+        if (prefs.getBoolean(KEY_RECOVERY_PENDING, false)) {
+            showRecoveryShell()
+            secureUiInitializationComplete = true
+            if (activityStarted) applyStartedStateAfterSecureInitialization()
+            return
+        }
+
+        initFirebase()
+        currentVoiceMode.codec2Mode?.let { codec2 = Codec2Bridge(it) }
 
         val savedId = prefs.getString(KEY_LOCAL_ID, null)
         val savedV1Secret = prefs.getString(KEY_PHOTO_ACCOUNT_SECRET, null)
@@ -1922,6 +1935,12 @@ class MainActivity : AppCompatActivity() {
         binding.btnLoginWithPassword.isEnabled = idle && passwordOk && photoOk
     }
 
+    private fun deriveSelfEnrollmentLocalId(cryptoSecret: ByteArray): String {
+        val publicKey = identityKeyDeriver.deriveEcKeyPair(cryptoSecret).public.encoded
+        return sha256("xlink-id-v3:".toByteArray(Charsets.UTF_8) + publicKey)
+            .take(16).joinToString("") { "%02X".format(it) }
+    }
+
     /** Derive and store the account secret without sending photo or password to the server. */
     private fun loginWithPhotoAndPassword() {
         val password = binding.authPasswordInput.text?.toString().orEmpty()
@@ -1944,8 +1963,8 @@ class MainActivity : AppCompatActivity() {
                     val accountId = if (migrate) {
                         requireNotNull(prefs.getString(KEY_LOCAL_ID, null))
                     } else {
-                        val localBytes = sha256("localid-v2:".toByteArray(Charsets.UTF_8) + master)
-                        localBytes.take(4).joinToString("") { "%02X".format(it) }
+                        val candidateCrypto = sha256("crypto-v2:".toByteArray(Charsets.UTF_8) + master)
+                        deriveSelfEnrollmentLocalId(candidateCrypto)
                     }
                     val crypto = sha256("crypto-v2:".toByteArray(Charsets.UTF_8) + master)
                     accountId to crypto
@@ -3704,15 +3723,21 @@ class MainActivity : AppCompatActivity() {
             }
 
             override suspend fun bind(request: BindLocalIdRotationRequest): Boolean {
+                val enrollmentKey = prefs.getString(KEY_ENROLLMENT_IDEMPOTENCY, null)
+                    ?: java.util.UUID.randomUUID().toString().also {
+                        prefs.edit().putString(KEY_ENROLLMENT_IDEMPOTENCY, it).commit()
+                    }
                 val data = hashMapOf<String, Any>(
                     "localId" to request.localId,
                     "pubkey" to b64(request.proposedPublicKey),
                     "signature" to b64(request.signature),
-                    "ts" to request.timestampMillis
+                    "ts" to request.timestampMillis,
+                    "idempotencyKey" to enrollmentKey
                 )
                 request.previousSignature?.let { data["prevSignature"] = b64(it) }
                 val response = com.google.firebase.functions.FirebaseFunctions.getInstance()
-                    .getHttpsCallable("bindLocalId").call(data).await()
+                    .getHttpsCallable(if (request.previousSignature == null) "enrollIdentity" else "bindLocalId")
+                    .call(data).await()
                 return (response.data as? Map<*, *>)?.get("ok") == true
             }
 
@@ -5637,8 +5662,130 @@ class MainActivity : AppCompatActivity() {
         markVisibleChatRead(remoteId)
     }
 
+    private fun showRecoveryShell() {
+        localId = ""
+        coreStarted = false
+        appUnlocked = false
+        binding.photoAuthScreen.visibility = View.GONE
+        binding.contactListScreen.visibility = View.GONE
+        binding.addContactScreen.visibility = View.GONE
+        binding.chatScreen.visibility = View.GONE
+        binding.lockScreen.visibility = View.VISIBLE
+        binding.lockStatus.text = "Данные защищены. Введите PIN, чтобы открыть пустое приложение."
+        binding.pinInput.visibility = View.VISIBLE
+        binding.btnUnlock.visibility = View.VISIBLE
+        binding.btnUseBiometric.visibility = View.GONE
+        binding.btnRecoverData.visibility = View.GONE
+        binding.pinInput.text?.clear()
+        binding.drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_CLOSED)
+    }
+
+    private fun openRecoveryShell() {
+        appUnlocked = true
+        binding.lockStatus.text = "Пустое защищённое приложение. Для возврата данных нужны исходные фото и пароль."
+        binding.pinInput.visibility = View.GONE
+        binding.btnUnlock.visibility = View.GONE
+        binding.btnUseBiometric.visibility = View.GONE
+        binding.btnRecoverData.visibility = View.VISIBLE
+    }
+
+    private fun startRecoveryRestore() {
+        if (!prefs.getBoolean(KEY_RECOVERY_PENDING, false)) return
+        Toast.makeText(this, "Выберите исходную фотографию", Toast.LENGTH_SHORT).show()
+        backupRestorePhotoLauncher.launch("image/*")
+    }
+
+    private fun promptRecoveryPassword(photoUri: Uri) {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint = "Пароль аккаунта"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Восстановление данных")
+            .setMessage("Введите пароль, который использовался вместе с этой фотографией.")
+            .setView(input)
+            .setPositiveButton("Восстановить") { _, _ ->
+                val password = input.text?.toString().orEmpty()
+                if (password.isEmpty()) {
+                    Toast.makeText(this, "Пароль обязателен", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                restoreInternalEmergencyBackup(photoUri, password)
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    @android.annotation.SuppressLint("ApplySharedPref")
+    private fun restoreInternalEmergencyBackup(photoUri: Uri, password: String) {
+        binding.lockStatus.text = "Проверяем фото и пароль…"
+        binding.btnRecoverData.isEnabled = false
+        ioScope.launch(Dispatchers.Main) {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val photoBytes = contentResolver.openInputStream(photoUri)?.use { it.readBytes() }
+                        ?: error("photo unavailable")
+                    val master = identityKeyDeriver.pbkdf2(
+                        password.toByteArray(Charsets.UTF_8), photoBytes, V2_PBKDF2_ITERS, 32
+                    )
+                    val crypto = sha256("crypto-v2:".toByteArray(Charsets.UTF_8) + master)
+                    val candidateIds = listOf(
+                        deriveSelfEnrollmentLocalId(crypto),
+                        sha256("localid-v2:".toByteArray(Charsets.UTF_8) + master)
+                            .take(4).joinToString("") { "%02X".format(it) }
+                    )
+                    try {
+                        val file = emergencyBackupFile()
+                        var restored: Pair<String, BackupSnapshot>? = null
+                        for (candidateId in candidateIds.distinct()) {
+                            val backupSecret = deriveV2BackupSecret(crypto, candidateId)
+                            try {
+                                val snapshot = backupRepository.decode(file.readBytes(), backupSecret)
+                                if (snapshot.localId == candidateId) {
+                                    restored = candidateId to snapshot
+                                    break
+                                }
+                            } catch (_: AEADBadTagException) {
+                                // Try the legacy v2 localId derivation for existing installs.
+                            } finally {
+                                backupSecret.fill(0)
+                            }
+                        }
+                        val (id, snapshot) = restored ?: error("credential mismatch")
+                        Triple(id, crypto, snapshot)
+                    } finally {
+                        master.fill(0)
+                        photoBytes.fill(0)
+                    }
+                }
+                val (id, crypto, snapshot) = result
+                prefs.edit()
+                    .putString(KEY_LOCAL_ID, id)
+                    .putString(KEY_V2_CRYPTO_SECRET, b64(crypto))
+                    .putInt(KEY_AUTH_VERSION, 2)
+                    .putInt(KEY_PIN_FAILURES, 0)
+                    .commit().also { check(it) }
+                crypto.fill(0)
+                restoreBackupSnapshot(snapshot)
+                check(prefs.edit()
+                    .putBoolean(KEY_RECOVERY_PENDING, false)
+                    .putBoolean(KEY_RECOVERY_UNLOCKED, false)
+                    .commit())
+                binding.btnRecoverData.isEnabled = true
+                initFirebase()
+                binding.lockScreen.visibility = View.GONE
+                continueWithLocalIdentity(id)
+                Toast.makeText(this@MainActivity, "Данные восстановлены", Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {
+                binding.btnRecoverData.isEnabled = true
+                binding.lockStatus.text = "Не удалось восстановить данные. Проверьте исходные фото и пароль."
+            }
+        }
+    }
+
     private var pinCheckInProgress = false
     private var pinSaveInProgress = false
+    private var panicWipeInProgress = false
 
     private fun attemptPinUnlock(pin: String) {
         if (pinCheckInProgress) return
@@ -5670,20 +5817,28 @@ class MainActivity : AppCompatActivity() {
                 val enteredHash = withContext(Dispatchers.Default) { hashPin(pin, b64decode(storedSalt)) }
                 if (localId == accountId && generation == foregroundGeneration && activityStarted &&
                     binding.lockScreen.visibility == View.VISIBLE && !isFinishing && !isDestroyed) {
-                    applyPinCheck(enteredHash, storedHash, failures, nowMs)
+                    applyPinCheck(enteredHash, storedHash, storedSalt, failures, nowMs)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 binding.lockStatus.setText(R.string.pin_unavailable)
             } finally {
-                pinCheckInProgress = false
-                binding.btnUnlock.isEnabled = true
+                if (!panicWipeInProgress) {
+                    pinCheckInProgress = false
+                    binding.btnUnlock.isEnabled = true
+                }
             }
         }
     }
 
-    private fun applyPinCheck(enteredHash: String, storedHash: String, failures: Int, nowMs: Long) {
+    private fun applyPinCheck(
+        enteredHash: String,
+        storedHash: String,
+        storedSalt: String,
+        failures: Int,
+        nowMs: Long
+    ) {
         // Constant-time compare: String == leaks timing on per-character mismatch
         // position, letting an attacker grind toward the right prefix.
         if (java.security.MessageDigest.isEqual(
@@ -5693,7 +5848,8 @@ class MainActivity : AppCompatActivity() {
                 .putInt(KEY_PIN_FAILURES, 0)
                 .putLong(KEY_PIN_LOCKOUT_UNTIL, 0L)
                 .apply()
-            hideLockScreen()
+            if (prefs.getBoolean(KEY_RECOVERY_PENDING, false)) openRecoveryShell()
+            else hideLockScreen()
         } else {
             val newFailures = failures + 1
             val edit = prefs.edit().putInt(KEY_PIN_FAILURES, newFailures)
@@ -5703,14 +5859,7 @@ class MainActivity : AppCompatActivity() {
             // access by simply reinstalling. Wipe is the only sane response to N PIN
             // failures on a device the attacker physically holds.
             if (newFailures >= 10) {
-                Log.w(TAG, "PIN brute-force threshold reached — wiping local account")
-                Toast.makeText(this,
-                    "Too many failed attempts — local account wiped",
-                    Toast.LENGTH_LONG).show()
-                // doLogout() handles: cancel jobs/listeners, clear all prefs, delete
-                // photo files, recreate() into the photo-auth screen. Same teardown
-                // as voluntary logout — but here it's forced by N PIN failures.
-                doLogout()
+                beginEmergencyWipe(storedHash, storedSalt)
                 return
             }
             if (newFailures >= 3) {
@@ -5721,6 +5870,86 @@ class MainActivity : AppCompatActivity() {
             binding.lockStatus.text = "Wrong PIN ($newFailures/10)"
             binding.pinInput.text?.clear()
         }
+    }
+
+    private fun emergencyBackupFile(): java.io.File =
+        java.io.File(java.io.File(filesDir, "auto-backup"), "xlink_backup_auto.xlinkbak")
+
+    @android.annotation.SuppressLint("ApplySharedPref")
+    private fun beginEmergencyWipe(pinHash: String, pinSalt: String) {
+        panicWipeInProgress = true
+        pinCheckInProgress = true
+        binding.btnUnlock.isEnabled = false
+        binding.lockStatus.text = "Создаём защищённую резервную копию…"
+        stopAccountRuntime()
+        ioScope.launch(Dispatchers.Main) {
+            try {
+                withContext(Dispatchers.IO) {
+                    val selection = selectCurrentAccountBackupSecret(
+                        prefs.getString(KEY_LOCAL_ID, null),
+                        prefs.getString(KEY_V2_CRYPTO_SECRET, null),
+                        prefs.getString(KEY_PHOTO_ACCOUNT_SECRET, null)
+                    )
+                    val available = selection as? BackupSecretSelection.Available
+                    check(available?.source == BackupSecretSource.V2_ACCOUNT) {
+                        "photo+password recovery is unavailable for this account"
+                    }
+                    val secret = requireNotNull(available).secret
+                    try {
+                        val snapshot = BackupSnapshotCodec.collect(prefs, System.currentTimeMillis())
+                        val file = BackupRepository().publishAutoBackup(
+                            java.io.File(filesDir, "auto-backup"), prefs, snapshot, secret
+                        )
+                        val verified = BackupRepository().decode(file.readBytes(), secret)
+                        check(verified.localId == snapshot.localId)
+                    } finally {
+                        secret.fill(0)
+                    }
+                }
+                val backupPath = emergencyBackupFile().absolutePath
+                prefs.edit().clear()
+                    .putBoolean(KEY_APP_LOCK_ENABLED, true)
+                    .putString(KEY_APP_PIN_HASH, pinHash)
+                    .putString(KEY_APP_PIN_SALT, pinSalt)
+                    .putInt(KEY_PIN_FAILURES, 0)
+                    .putLong(KEY_PIN_LOCKOUT_UNTIL, 0L)
+                    .putBoolean(KEY_RECOVERY_PENDING, true)
+                    .putBoolean(KEY_RECOVERY_UNLOCKED, false)
+                    .putString(KEY_RECOVERY_BACKUP_PATH, backupPath)
+                    .commit().also { check(it) }
+                messageLogs.clear()
+                receivedMessageIds.clear()
+                notificationManager().cancelAll()
+                binding.btnUnlock.isEnabled = true
+                pinCheckInProgress = false
+                panicWipeInProgress = false
+                Toast.makeText(this@MainActivity,
+                    "Данные защищены. Введите PIN для открытия пустого приложения.",
+                    Toast.LENGTH_LONG).show()
+                recreate()
+            } catch (error: Exception) {
+                pinCheckInProgress = false
+                panicWipeInProgress = false
+                binding.btnUnlock.isEnabled = true
+                binding.lockStatus.text = "Резервную копию создать не удалось. Данные не удалены."
+                Log.e(TAG, "Emergency backup failed; local data kept", error)
+            }
+        }
+    }
+
+    private fun stopAccountRuntime() {
+        identityMigrationJob?.cancel()
+        identityMigrationJob = null
+        identityMigrationRuntime = null
+        deactivateIdentityNetwork()
+        messagePollJob?.cancel()
+        messagePollJob = null
+        cancelCallTimeout()
+        removeListeners()
+        incomingListener?.remove(); incomingListener = null
+        messageInboxListener?.remove(); messageInboxListener = null
+        incomingTransferListener?.remove(); incomingTransferListener = null
+        cleanupPhotoTransfer()
     }
 
     private fun showBiometricPrompt() {
@@ -8622,6 +8851,10 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_APP_PIN_SALT = "app_pin_salt"
         private const val KEY_PIN_FAILURES = "app_pin_failures"
         private const val KEY_PIN_LOCKOUT_UNTIL = "app_pin_lockout_until"
+        private const val KEY_RECOVERY_PENDING = "pin_recovery_pending"
+        private const val KEY_RECOVERY_UNLOCKED = "pin_recovery_unlocked"
+        private const val KEY_RECOVERY_BACKUP_PATH = "pin_recovery_backup_path"
+        private const val KEY_ENROLLMENT_IDEMPOTENCY = "identity_enrollment_idempotency"
         // v3 = PBKDF2 + random 16-byte salt (defeats GPU brute force).
         // v2 = legacy SHA-256 derivation; still supported on import.
         private const val BACKUP_VERSION = 3

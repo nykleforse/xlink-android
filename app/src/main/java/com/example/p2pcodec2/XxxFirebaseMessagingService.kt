@@ -30,6 +30,12 @@ class XxxFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
+        // A PIN panic wipe leaves an encrypted recovery file but deliberately
+        // disables all account activity until the owner restores photo+password.
+        if (securePrefsOrNull()?.getBoolean(KEY_PIN_RECOVERY_PENDING, false) == true) {
+            cancelCallNotification()
+            return
+        }
         createNotificationChannels()
         when (message.data["type"]) {
             "call" -> showCallNotification(message.data)
@@ -251,6 +257,7 @@ class XxxFirebaseMessagingService : FirebaseMessagingService() {
         getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
     companion object {
+        private const val KEY_PIN_RECOVERY_PENDING = "pin_recovery_pending"
         internal const val ACTION_TOKEN_REFRESHED = "com.example.xxxlinkxxx.action.FCM_TOKEN_REFRESHED"
         private const val KEY_CONTACT_PREFIX = "contact_name_"
         private const val KEY_UNREAD_NOTIFICATION_COUNT = "unread_notification_count"

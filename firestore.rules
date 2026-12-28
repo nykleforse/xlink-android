@@ -139,9 +139,10 @@ service cloud.firestore {
     // Public binding discovery contains no device membership data.
     match /bindingPublicKeys/{localId} {
       allow get: if request.auth != null && isShortId(localId) &&
-        resource.data.keys().hasOnly(['pubkey', 'updatedAt']) &&
-        isNonEmptyString(resource.data.pubkey, 4096) &&
-        resource.data.updatedAt is timestamp;
+        (!exists(/databases/$(database)/documents/bindingPublicKeys/$(localId)) ||
+          (resource.data.keys().hasOnly(['pubkey', 'updatedAt']) &&
+           isNonEmptyString(resource.data.pubkey, 4096) &&
+           resource.data.updatedAt is timestamp));
       allow list, create, update, delete: if false;
     }
 

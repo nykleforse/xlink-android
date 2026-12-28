@@ -63,6 +63,7 @@
     <string name="app_lock_pin">PIN</string>
     <string name="app_lock_unlock">Unlock</string>
     <string name="app_lock_biometric">Use biometric</string>
+    <string name="recover_data">Restore data</string>
     <string name="incoming_call">Incoming call</string>
     <string name="outgoing_call">Calling</string>
     <string name="active_call">Connected</string>

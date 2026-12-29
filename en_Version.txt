@@ -190,6 +190,10 @@ New features and fixes:
 - *New installations show a five-step onboarding guide with skip, back, next, and finish controls before account setup.*
 - *Signed-in users can reopen the onboarding guide from the account menu; its installation-level state survives logout.*
 
+Version v3.3.1
+
+- *Android `versionCode` increased to `3006` so the release installs over v3.2.3-beta (`versionCode 3005`).*
+
 Version v3.3
 
 New features and fixes:

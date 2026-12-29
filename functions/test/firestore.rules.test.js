@@ -172,14 +172,6 @@ test("private bindings are unreadable while clean public discovery keys are get-
   const publicKey = await assertSucceeds(getDoc(doc(aliceDb, `bindingPublicKeys/${ALICE}`)));
   assert.deepEqual(Object.keys(publicKey.data()).sort(), ["pubkey", "updatedAt"]);
   assert.equal(publicKey.data().devices, undefined);
-  await assertSucceeds(getDoc(doc(aliceDb, "bindingPublicKeys/CCCC")));
-  await assertSucceeds(getDoc(doc(harness.unauthenticated(), `bindingPublicKeys/${ALICE}`)));
-  await harness.seed(`bindingPublicKeys/DDDD`, {
-    pubkey: "legacy-pubkey", updatedAt: 1_700_000_000_000,
-  });
-  await assertSucceeds(getDoc(doc(aliceDb, "bindingPublicKeys/DDDD")));
-  await harness.seed(`bindingPublicKeys/EEEE`, {pubkey: "legacy-pubkey-no-time"});
-  await assertSucceeds(getDoc(doc(aliceDb, "bindingPublicKeys/EEEE")));
   await harness.seed(`bindingPublicKeys/${BOB}`, {
     pubkey: "test-pubkey", devices: {"uid-secret": 1_700_000_000_000},
     updatedAt: Timestamp.fromMillis(1_700_000_000_000),

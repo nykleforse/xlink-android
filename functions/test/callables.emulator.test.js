@@ -123,7 +123,7 @@ test("binding a reserved identity grants scoped Auth and Firestore access",
       const discovered = (await getDocFromServer(doc(other.db, publicPath))).data();
       assert.deepEqual(Object.keys(discovered).sort(), ["pubkey", "updatedAt"]);
       assert.equal(discovered.pubkey, account.pubkey);
-      assert.equal((await getDocFromServer(doc(guest.db, publicPath))).get("pubkey"), account.pubkey);
+      await assert.rejects(getDocFromServer(doc(guest.db, publicPath)), {code: "permission-denied"});
       await assert.rejects(getDocFromServer(doc(owner.db, bindingRef.path)), {code: "permission-denied"});
       await assert.rejects(getDocFromServer(doc(owner.db, ownerMapping.path)), {code: "permission-denied"});
 
@@ -143,26 +143,6 @@ test("binding a reserved identity grants scoped Auth and Firestore access",
       }), {ok: true, devices: 1});
       assert.equal((await bindingRef.get()).get("pubkey"), rotated.pubkey);
       assert.equal((await getDocFromServer(doc(other.db, publicPath))).get("pubkey"), rotated.pubkey);
-    });
-
-test("first enrollment accepts an unreserved legacy 8-character identity",
-    {timeout: 60_000}, async (t) => {
-      const owner = await client(t, "legacy-enrollment-owner");
-      const account = identity("2B1EBEF6");
-      const result = await owner.call("enrollIdentity", {
-        ...account.proof(owner.user.uid),
-        idempotencyKey: "legacy-enrollment-test-001",
-      });
-      assert.deepEqual(result, {ok: true, devices: 1});
-      const token = await owner.user.getIdTokenResult(true);
-      assert.equal(token.claims.localId, account.localId);
-      assert.equal((await adminDb.doc(`bindingPublicKeys/${account.localId}`).get()).get("pubkey"), account.pubkey);
-
-      const other = await client(t, "legacy-enrollment-other");
-      await denied(other, "enrollIdentity", {
-        ...identity(account.localId).proof(other.user.uid),
-        idempotencyKey: "legacy-enrollment-test-002",
-      }, "already-exists");
     });
 
 test("the fourth device evicts the oldest device even when it retains an issued claim",

@@ -1102,17 +1102,6 @@
                         android:visibility="gone"
                         android:paddingTop="12dp"
                         android:paddingBottom="12dp" />
-
-                    <Button
-                        android:id="@+id/btnRecoverData"
-                        style="@style/XLinkActionButton.Primary"
-                        android:layout_width="200dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
-                        android:text="@string/recover_data"
-                        android:visibility="gone"
-                        android:paddingTop="12dp"
-                        android:paddingBottom="12dp" />
                 </LinearLayout>
             </ScrollView>
         </LinearLayout>

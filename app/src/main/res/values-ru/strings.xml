@@ -15,5 +15,4 @@
     <string name="onboarding_step_chat_body">Откройте контакт, чтобы отправить сообщение или фото. Из чата можно начать аудио- или видеозвонок, когда собеседник онлайн.</string>
     <string name="onboarding_step_security_title">Защитите доступ</string>
     <string name="onboarding_step_security_body">В меню включите блокировку приложения с PIN-кодом или биометрией. Перед сменой устройства или выходом создайте резервную копию.</string>
-    <string name="recover_data">Восстановить данные</string>
 </resources>

@@ -24,11 +24,6 @@ service cloud.firestore {
       return value is timestamp && value == request.time;
     }
 
-    function validPublicBindingUpdatedAt(data) {
-      return !('updatedAt' in data) ||
-        data.updatedAt is timestamp || data.updatedAt is int;
-    }
-
     function callParticipant(data) {
       return isShortId(data.callerId) &&
         isShortId(data.calleeId) &&
@@ -141,17 +136,12 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Public binding discovery contains no device membership data. Older
-    // installs wrote updatedAt as epoch millis (or omitted it), so retain
-    // read compatibility while keeping the document shape allow-listed.
-    // This is intentionally unauthenticated: identity migration must discover
-    // the public key before the Auth claim is refreshed.
+    // Public binding discovery contains no device membership data.
     match /bindingPublicKeys/{localId} {
-      allow get: if isShortId(localId) &&
-        (!exists(/databases/$(database)/documents/bindingPublicKeys/$(localId)) ||
-          (resource.data.keys().hasOnly(['pubkey', 'updatedAt']) &&
-           isNonEmptyString(resource.data.pubkey, 4096) &&
-           validPublicBindingUpdatedAt(resource.data)));
+      allow get: if request.auth != null && isShortId(localId) &&
+        resource.data.keys().hasOnly(['pubkey', 'updatedAt']) &&
+        isNonEmptyString(resource.data.pubkey, 4096) &&
+        resource.data.updatedAt is timestamp;
       allow list, create, update, delete: if false;
     }
 

@@ -144,8 +144,10 @@ service cloud.firestore {
     // Public binding discovery contains no device membership data. Older
     // installs wrote updatedAt as epoch millis (or omitted it), so retain
     // read compatibility while keeping the document shape allow-listed.
+    // This is intentionally unauthenticated: identity migration must discover
+    // the public key before the Auth claim is refreshed.
     match /bindingPublicKeys/{localId} {
-      allow get: if request.auth != null && isShortId(localId) &&
+      allow get: if isShortId(localId) &&
         (!exists(/databases/$(database)/documents/bindingPublicKeys/$(localId)) ||
           (resource.data.keys().hasOnly(['pubkey', 'updatedAt']) &&
            isNonEmptyString(resource.data.pubkey, 4096) &&

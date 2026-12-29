@@ -173,6 +173,7 @@ test("private bindings are unreadable while clean public discovery keys are get-
   assert.deepEqual(Object.keys(publicKey.data()).sort(), ["pubkey", "updatedAt"]);
   assert.equal(publicKey.data().devices, undefined);
   await assertSucceeds(getDoc(doc(aliceDb, "bindingPublicKeys/CCCC")));
+  await assertSucceeds(getDoc(doc(harness.unauthenticated(), `bindingPublicKeys/${ALICE}`)));
   await harness.seed(`bindingPublicKeys/DDDD`, {
     pubkey: "legacy-pubkey", updatedAt: 1_700_000_000_000,
   });

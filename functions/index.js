@@ -54,7 +54,9 @@ function isShortId(value) {
  *   Custom claim { localId } set on the Firebase Auth user.
  *
  * Behavior:
- *   - The localId must already have an authoritative binding reservation.
+ *   - A free legacy localId is claimed atomically by the first valid key proof.
+ *   - An existing localId remains authoritative; a different key requires
+ *     proof from the previously bound key before rotation.
  *   - Calls verify against the stored key; rotation additionally requires old-key proof.
  *   - LRU eviction: when devices map reaches MAX_DEVICES, the oldest entry
  *     by timestamp is removed before adding the new uid.
@@ -101,15 +103,15 @@ exports.bindLocalId = onCall({region: "us-central1"}, async (request) => {
   let deviceCount = 0;
   await db.runTransaction(async (transaction) => {
     const snap = await transaction.get(bindRef);
-    if (!snap.exists) {
-      throw new HttpsError("failed-precondition", "Identity is not reserved");
-    }
-    const stored = snap.data();
+    // A fresh photo+password account owns a legacy ID by first successful
+    // claim. The transaction makes this race-safe: once a binding exists, all
+    // later callers must satisfy the existing-key/rotation proof below.
+    const stored = snap.exists ? snap.data() : {pubkey, devices: {}};
     const storedPubkey = stored.pubkey;
     if (typeof storedPubkey !== "string" || storedPubkey.length === 0) {
       throw new HttpsError("failed-precondition", "Identity reservation is invalid");
     }
-    if (storedPubkey !== pubkey) {
+    if (snap.exists && storedPubkey !== pubkey) {
       // Key rotation. The caller must additionally prove possession of the
       // OLD private key by signing the same blob with it. This closes the
       // identity-hijack window that existed in v1.15.6–v1.15.7, where the

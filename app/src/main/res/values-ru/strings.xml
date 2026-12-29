@@ -1,4 +1,5 @@
 <resources>
+    <string name="identity_verification_unavailable">Проверка личности временно недоступна. Нажмите «Повторить».</string>
     <string name="onboarding_menu">Как пользоваться X-link</string>
     <string name="onboarding_progress">%1$d из %2$d</string>
     <string name="onboarding_back">Назад</string>

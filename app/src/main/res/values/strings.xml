@@ -2,6 +2,7 @@
     <string name="app_name">X-link</string>
     <string name="missing_firebase_config">Missing Firebase config</string>
     <string name="identity_verification_unavailable_retrying">Identity verification unavailable. Retrying…</string>
+    <string name="identity_verification_unavailable">Identity verification is temporarily unavailable. Tap Retry to try again.</string>
     <string name="identity_connecting">Connecting your account…</string>
     <string name="identity_loading_local">Loading your account…</string>
     <string name="identity_connection_failed">Could not connect your account. Check your connection and retry.</string>

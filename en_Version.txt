@@ -190,6 +190,15 @@ New features and fixes:
 - *New installations show a five-step onboarding guide with skip, back, next, and finish controls before account setup.*
 - *Signed-in users can reopen the onboarding guide from the account menu; its installation-level state survives logout.*
 
+Version v3.3
+
+New features and fixes:
+
+- *Fresh photo+password accounts can claim a free legacy-format ID atomically, while an occupied ID remains protected by the existing key proof.*
+- *Identity discovery accepts an authenticated missing public-key document without weakening private binding, message, call, or candidate rules.*
+- *Identity startup applies bounded retry, explicit timeouts, and a manual retry state instead of looping forever on temporary Firebase failures.*
+- *Anonymous authentication remains technical-only; no email, phone number, name, or user profile is introduced.*
+
 Next versions:
 
 - Add a new version chapter below this one.

@@ -26,7 +26,7 @@ For source owners and agent startup, see the [project map](PROJECT_MAP.md).
 | Layer | Mechanism |
 |------|-----------|
 | Identity | Photo and password derive a v2 account secret and a separate `localId` through PBKDF2-HMAC-SHA256 (600,000 iterations) and domain-separated hashes. Controlled migration governs when an account can switch from its legacy P-256 key to the portable key. |
-| Server bind | Firebase Auth anonymous UID → callable `bindLocalId`; ECDSA proof is accepted only for an authoritative, pre-existing binding reservation |
+| Server bind | Firebase Auth anonymous UID → callable `bindLocalId`; a free legacy ID is atomically claimed by its first valid key proof, while existing bindings require the stored-key proof for rotation |
 | Device cap | Each `localId` can have up to three bound Auth device UIDs. A new bind at capacity evicts the least recently bound UID from the authoritative binding. Push targets current bound UIDs with valid registrations. |
 | Messages | Firestore stores ECIES ciphertext with routing and delivery metadata. |
 | Keys at rest | `EncryptedSharedPreferences` wrapped by Android Keystore master key |
@@ -131,15 +131,15 @@ behind restrictive or symmetric NAT with your coturn configuration.
 
 ## Production rollout
 
-The fail-closed rules require authoritative `bindings/{localId}` reservations and
-device membership before a client receives access. Before any production rollout,
+The fail-closed rules require authoritative `bindings/{localId}` ownership and
+device membership before a client receives access. A free legacy ID is claimed
+atomically by the first valid photo+password key proof; an occupied ID cannot be
+overwritten without the previously bound key. Before any production rollout,
 back up Firestore and verify the target project and credentials. From the repository
 root, run `npm --prefix functions run backfill:public-identities` in dry-run mode.
 Review the result before adding `-- --apply`. The migration copies public keys from
-existing reservations and removes legacy token fields. New bindings, device
-membership, claims, and ownership proof require separate provisioning. Complete
-the migration for existing accounts and define a trusted enrollment path for fresh
-identities before deploying the rules or functions.
+existing reservations and removes legacy token fields. Complete the migration for
+existing accounts before deploying the rules or functions.
 
 Retention cleanup defaults to a dry-run. Review the
 [backend rollout and readiness checks](docs/backend-operations.md) before

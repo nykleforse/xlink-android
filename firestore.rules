@@ -24,6 +24,11 @@ service cloud.firestore {
       return value is timestamp && value == request.time;
     }
 
+    function validPublicBindingUpdatedAt(data) {
+      return !('updatedAt' in data) ||
+        data.updatedAt is timestamp || data.updatedAt is int;
+    }
+
     function callParticipant(data) {
       return isShortId(data.callerId) &&
         isShortId(data.calleeId) &&
@@ -139,9 +144,10 @@ service cloud.firestore {
     // Public binding discovery contains no device membership data.
     match /bindingPublicKeys/{localId} {
       allow get: if request.auth != null && isShortId(localId) &&
-        resource.data.keys().hasOnly(['pubkey', 'updatedAt']) &&
-        isNonEmptyString(resource.data.pubkey, 4096) &&
-        resource.data.updatedAt is timestamp;
+        (!exists(/databases/$(database)/documents/bindingPublicKeys/$(localId)) ||
+          (resource.data.keys().hasOnly(['pubkey', 'updatedAt']) &&
+           isNonEmptyString(resource.data.pubkey, 4096) &&
+           validPublicBindingUpdatedAt(resource.data)));
       allow list, create, update, delete: if false;
     }
 

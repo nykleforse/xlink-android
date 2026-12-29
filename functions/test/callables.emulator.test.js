@@ -102,12 +102,6 @@ test("binding a reserved identity grants scoped Auth and Firestore access",
       const ownerMapping = adminDb.doc(`deviceBindings/${owner.user.uid}`);
 
       await denied(guest, "bindLocalId", ownerProof, "unauthenticated");
-      await denied(owner, "bindLocalId", ownerProof, "failed-precondition");
-      assert.equal((await bindingRef.get()).exists, false);
-      assert.equal((await publicRef.get()).exists, false);
-      assert.equal((await ownerMapping.get()).exists, false);
-      assert.equal((await owner.user.getIdTokenResult(true)).claims.localId, undefined);
-
       await reserve(account);
       await denied(other, "bindLocalId", ownerProof);
       await denied(other, "bindLocalId", identity(account.localId).proof(other.user.uid));
@@ -143,6 +137,23 @@ test("binding a reserved identity grants scoped Auth and Firestore access",
       }), {ok: true, devices: 1});
       assert.equal((await bindingRef.get()).get("pubkey"), rotated.pubkey);
       assert.equal((await getDocFromServer(doc(other.db, publicPath))).get("pubkey"), rotated.pubkey);
+    });
+
+test("a free legacy ID is claimed once by the first valid photo+password key",
+    {timeout: 60_000}, async (t) => {
+      const [owner, other] = await Promise.all([
+        client(t, "fresh-owner"),
+        client(t, "fresh-other"),
+      ]);
+      const account = identity("FRESH001");
+      const bindingRef = adminDb.doc(`bindings/${account.localId}`);
+
+      const first = await bind(owner, account);
+      assert.deepEqual(first.result, {ok: true, devices: 1});
+      assert.equal((await bindingRef.get()).get("pubkey"), account.pubkey);
+
+      await denied(other, "bindLocalId", identity(account.localId).proof(other.user.uid));
+      assert.deepEqual(Object.keys((await bindingRef.get()).get("devices")), [owner.user.uid]);
     });
 
 test("the fourth device evicts the oldest device even when it retains an issued claim",

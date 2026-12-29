@@ -267,6 +267,8 @@ class MainActivity : AppCompatActivity() {
         )
     private var coreStarted = false
     private val authAttempt = AuthAttemptGate()
+    private val authTimeoutHandler by lazy { android.os.Handler(mainLooper) }
+    private var authTimeoutRunnable: Runnable? = null
     private val pendingNotification = PendingNotificationNavigation()
     private val composerState = MessageComposerState()
     private val chatDrafts = ChatDraftStore()
@@ -284,6 +286,7 @@ class MainActivity : AppCompatActivity() {
     private var composerFeedback: Int? = null
     private var identityStatusMessage = R.string.identity_connecting
     private var identityRetryAvailable = false
+    private var identityMigrationRetryCount = 0
     private var currentVoiceMode = VoiceMode.COMFY
 
     // ── Reply-to state ────────────────────────────────────────────────────────
@@ -671,6 +674,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun doLogout() {
         pendingNotification.clear()
+        authTimeoutRunnable?.let(authTimeoutHandler::removeCallbacks)
+        authTimeoutRunnable = null
         authAttempt.reset()
         // Stop ongoing background work
         identityMigrationJob?.cancel()
@@ -879,14 +884,24 @@ class MainActivity : AppCompatActivity() {
         }
         val attempt = authAttempt.begin() ?: return
         updateIdentityStatus(R.string.identity_connecting)
+        authTimeoutRunnable?.let(authTimeoutHandler::removeCallbacks)
+        authTimeoutRunnable = Runnable {
+            if (!authAttempt.finish(attempt) || isDestroyed || isFinishing) return@Runnable
+            Log.w(TAG, "Firebase Auth sign-in timed out")
+            updateIdentityStatus(R.string.identity_connection_failed, retry = true)
+        }.also { authTimeoutHandler.postDelayed(it, AUTH_SIGN_IN_TIMEOUT_MS) }
         auth.signInAnonymously()
             .addOnSuccessListener { result ->
+                authTimeoutRunnable?.let(authTimeoutHandler::removeCallbacks)
+                authTimeoutRunnable = null
                 if (!authAttempt.finish(attempt) || isDestroyed || isFinishing) return@addOnSuccessListener
                 authUid = result.user?.uid
                 if (authUid != null) onAuthReady()
                 else updateIdentityStatus(R.string.identity_connection_failed, retry = true)
             }
             .addOnFailureListener { e ->
+                authTimeoutRunnable?.let(authTimeoutHandler::removeCallbacks)
+                authTimeoutRunnable = null
                 if (!authAttempt.finish(attempt) || isDestroyed || isFinishing) return@addOnFailureListener
                 Log.w(TAG, "Firebase Auth sign-in failed: ${e.javaClass.simpleName}")
                 updateIdentityStatus(R.string.identity_connection_failed, retry = true)
@@ -965,6 +980,7 @@ class MainActivity : AppCompatActivity() {
     private fun onAuthReady() {
         if (authUid == null || localId.isBlank() || myEcKeyPair == null) return
         if (identityMigrationJob?.isActive == true || identityMigrationReady) return
+        identityMigrationRetryCount = 0
         updateIdentityStatus(R.string.identity_connecting)
         val runtime = identityMigrationRuntime ?: createIdentityMigrationRuntime().also {
             identityMigrationRuntime = it
@@ -1004,6 +1020,16 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 if (result.migration.outcome == IdentityMigrationOutcome.LOCKED) return@launch
+                identityMigrationRetryCount += 1
+                if (identityMigrationRetryCount >= IDENTITY_MIGRATION_MAX_AUTO_RETRIES) {
+                    withContext(Dispatchers.Main) {
+                        updateIdentityStatus(
+                            R.string.identity_verification_unavailable,
+                            retry = true
+                        )
+                    }
+                    return@launch
+                }
                 delay(IDENTITY_MIGRATION_RETRY_MS)
             }
         }
@@ -3691,8 +3717,10 @@ class MainActivity : AppCompatActivity() {
         val store = SecureIdentityMigrationStore(migrationPreferences, ::b64, ::b64decode)
         val gateway = object : IdentityMigrationGateway {
             override suspend fun discover(localId: String): DiscoveredIdentityBinding {
-                val snapshot = (db ?: error("Firestore unavailable"))
-                    .collection("bindingPublicKeys").document(localId).get().await()
+                val snapshot = withTimeout(20_000L) {
+                    (db ?: error("Firestore unavailable"))
+                        .collection("bindingPublicKeys").document(localId).get(Source.SERVER).await()
+                }
                 if (!snapshot.exists()) return DiscoveredIdentityBinding.Missing
                 val encoded = snapshot.getString("pubkey") ?: return DiscoveredIdentityBinding.Malformed
                 val bytes = runCatching { b64decode(encoded) }.getOrNull()
@@ -3712,13 +3740,17 @@ class MainActivity : AppCompatActivity() {
                 )
                 request.previousSignature?.let { data["prevSignature"] = b64(it) }
                 val response = com.google.firebase.functions.FirebaseFunctions.getInstance()
-                    .getHttpsCallable("bindLocalId").call(data).await()
+                    .getHttpsCallable("bindLocalId")
+                    .withTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                    .call(data).await()
                 return (response.data as? Map<*, *>)?.get("ok") == true
             }
 
             override suspend fun refreshAndVerifyClaim(localId: String): Boolean {
                 val user = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser ?: return false
-                return user.getIdToken(true).await().claims["localId"] == localId
+                return withTimeout(20_000L) {
+                    user.getIdToken(true).await().claims["localId"] == localId
+                }
             }
         }
         return IdentityMigrationRuntime(store, gateway, System::currentTimeMillis)
@@ -8523,6 +8555,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        authTimeoutRunnable?.let(authTimeoutHandler::removeCallbacks)
+        authTimeoutRunnable = null
         authAttempt.reset()
         onboardingDialog?.dismiss()
         onboardingDialog = null
@@ -8609,6 +8643,8 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_V2_CRYPTO_SECRET = "v2_crypto_secret"
         private const val V2_PBKDF2_ITERS = 600_000
         private const val IDENTITY_MIGRATION_RETRY_MS = 5_000L
+        private const val IDENTITY_MIGRATION_MAX_AUTO_RETRIES = 6
+        private const val AUTH_SIGN_IN_TIMEOUT_MS = 20_000L
         // ── Photo transfer hardening (v1.14.16) ──────────────────────────
         /** Stale-offer cutoff: ignore pending transfers older than this when listening. */
         private const val PHOTO_OFFER_TTL_MS = 10 * 60_000L

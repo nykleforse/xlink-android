@@ -25,7 +25,7 @@ npm ci
 npm run test:rules:security-target
 ```
 
-The callable suite starts Auth, Functions, and Firestore together on the isolated demo project `demo-xlink-callables`. It executes the actual `bindLocalId`, `upsertGroup`, `leaveGroup`, `deleteGroup`, and `confirmGroupMembership` endpoints through the client SDK. The tests cover key proof and rotation, device eviction, claim and Firestore access, and group roles. The Admin SDK seeds trusted reservations in the emulator because fresh identity enrollment still needs a provisioning flow.
+The callable suite starts Auth, Functions, and Firestore together on the isolated demo project `demo-xlink-callables`. It executes the actual `bindLocalId`, `upsertGroup`, `leaveGroup`, `deleteGroup`, and `confirmGroupMembership` endpoints through the client SDK. The tests cover free legacy-ID first claim, occupied-ID protection, key proof and rotation, device eviction, claim and Firestore access, and group roles. The Admin SDK seeds reservations for existing-identity and multi-device scenarios.
 
 The Functions runtime stays on Node.js 22. Audit the deployed dependency tree with `npm audit --omit=dev` and the complete tooling tree with `npm audit`. Admin 14 and Functions 7 move the runtime to patched dependencies. Some audit entries remain in emulator tooling. The patched Firebase client/rules test major requires Node.js 24.12+, and the patched `tar` major changes the API that the pinned CLI uses. Review those updates when the test toolchain can move together.
 

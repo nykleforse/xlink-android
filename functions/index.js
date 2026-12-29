@@ -37,6 +37,10 @@ function isShortId(value) {
   return typeof value === "string" && /^[A-Z0-9]{4,32}$/.test(value);
 }
 
+function isLegacyLocalId(value) {
+  return typeof value === "string" && /^[0-9A-F]{8}$/.test(value);
+}
+
 function selfEnrollmentLocalId(pubkeyB64) {
   return crypto.createHash("sha256")
       .update(Buffer.from("xlink-id-v3:", "utf8"))
@@ -59,7 +63,12 @@ exports.enrollIdentity = onCall({region: "us-central1"}, async (request) => {
       typeof idempotencyKey !== "string" || !/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey)) {
     throw new HttpsError("invalid-argument", "Invalid enrollment payload");
   }
-  if (selfEnrollmentLocalId(pubkey) !== localId) {
+  // v3 identities are self-describing from their public key. Legacy v2
+  // identities use an 8-character KDF-derived ID, so the server cannot
+  // recompute that ID from the public key. Allow first enrollment only when
+  // the legacy ID is still unclaimed; existing bindings remain protected by
+  // the stored public key check below.
+  if (selfEnrollmentLocalId(pubkey) !== localId && !isLegacyLocalId(localId)) {
     throw new HttpsError("invalid-argument", "Identity proof does not match localId");
   }
   if (Math.abs(Date.now() - ts) > 60_000) {

@@ -584,10 +584,11 @@ class MainActivity : AppCompatActivity() {
         initFirebase()
         currentVoiceMode.codec2Mode?.let { codec2 = Codec2Bridge(it) }
 
-        val savedId = prefs.getString(KEY_LOCAL_ID, null)
+        val storedId = prefs.getString(KEY_LOCAL_ID, null)
         val savedV1Secret = prefs.getString(KEY_PHOTO_ACCOUNT_SECRET, null)
         val savedV2Secret = prefs.getString(KEY_V2_CRYPTO_SECRET, null)
         val authVersion = prefs.getInt(KEY_AUTH_VERSION, 1)
+        val savedId = restoreLegacyLocalIdIfNeeded(storedId, authVersion, savedV2Secret)
 
         when {
             // Already on v2 — go straight in.
@@ -659,6 +660,36 @@ class MainActivity : AppCompatActivity() {
             binding.photoAuthScreen.visibility = View.GONE
             startCore()
         }
+    }
+
+    /**
+     * Keep the pre-v3 identity format for every existing account. The v3
+     * self-enrollment ID was introduced for migration, but it changed the
+     * public identifier of accounts that already had a stable localid-v2.
+     * The v2 crypto secret is enough to deterministically recover that ID.
+     */
+    private fun restoreLegacyLocalIdIfNeeded(
+        storedId: String?,
+        authVersion: Int,
+        encodedCryptoSecret: String?
+    ): String? {
+        if (authVersion < 2 || storedId.isNullOrBlank() || encodedCryptoSecret.isNullOrBlank()) {
+            return storedId
+        }
+        val legacyId = runCatching {
+            val cryptoSecret = b64decode(encodedCryptoSecret)
+            sha256("localid-v2:".toByteArray(Charsets.UTF_8) + cryptoSecret)
+                .take(4)
+                .joinToString("") { "%02X".format(it) }
+        }.getOrNull() ?: return storedId
+        if (storedId == legacyId) return storedId
+
+        // This is a format rollback only. Preserve messages and account keys;
+        // discard migration markers that belong to the v3 identity format.
+        val editor = prefs.edit().putString(KEY_LOCAL_ID, legacyId)
+        SecureIdentityMigrationStore.metadataKeys.forEach(editor::remove)
+        check(editor.commit()) { "legacy identity rollback was not persisted" }
+        return legacyId
     }
 
     private fun showPhotoAuthScreen() {
@@ -1935,10 +1966,9 @@ class MainActivity : AppCompatActivity() {
         binding.btnLoginWithPassword.isEnabled = idle && passwordOk && photoOk
     }
 
-    private fun deriveSelfEnrollmentLocalId(cryptoSecret: ByteArray): String {
-        val publicKey = identityKeyDeriver.deriveEcKeyPair(cryptoSecret).public.encoded
-        return sha256("xlink-id-v3:".toByteArray(Charsets.UTF_8) + publicKey)
-            .take(16).joinToString("") { "%02X".format(it) }
+    private fun deriveLegacyLocalId(cryptoSecret: ByteArray): String {
+        return sha256("localid-v2:".toByteArray(Charsets.UTF_8) + cryptoSecret)
+            .take(4).joinToString("") { "%02X".format(it) }
     }
 
     /**
@@ -1985,7 +2015,7 @@ class MainActivity : AppCompatActivity() {
                         requireNotNull(prefs.getString(KEY_LOCAL_ID, null))
                     } else {
                         val candidateCrypto = sha256("crypto-v2:".toByteArray(Charsets.UTF_8) + master)
-                        deriveSelfEnrollmentLocalId(candidateCrypto)
+                        deriveLegacyLocalId(candidateCrypto)
                     }
                     val crypto = sha256("crypto-v2:".toByteArray(Charsets.UTF_8) + master)
                     accountId to crypto
@@ -5751,11 +5781,7 @@ class MainActivity : AppCompatActivity() {
                         password.toByteArray(Charsets.UTF_8), photoBytes, V2_PBKDF2_ITERS, 32
                     )
                     val crypto = sha256("crypto-v2:".toByteArray(Charsets.UTF_8) + master)
-                    val candidateIds = listOf(
-                        deriveSelfEnrollmentLocalId(crypto),
-                        sha256("localid-v2:".toByteArray(Charsets.UTF_8) + master)
-                            .take(4).joinToString("") { "%02X".format(it) }
-                    )
+                    val candidateIds = listOf(deriveLegacyLocalId(crypto))
                     try {
                         val file = emergencyBackupFile()
                         var restored: Pair<String, BackupSnapshot>? = null

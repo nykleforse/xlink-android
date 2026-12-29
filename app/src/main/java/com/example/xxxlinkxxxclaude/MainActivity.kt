@@ -911,21 +911,6 @@ class MainActivity : AppCompatActivity() {
         if (authUid == null) signInAnonymouslyIfNeeded() else onAuthReady()
     }
 
-    /**
-     * A locked migration cannot be fixed by retrying the same derived key.
-     * Let the owner re-enter the photo and password, which clears only the
-     * migration markers after successful authentication and keeps account data.
-     */
-    private fun reauthenticateLockedAccount() {
-        if (loginInProgress || isFinishing || isDestroyed) return
-        val authVersion = prefs.getInt(KEY_AUTH_VERSION, 1)
-        migratingV1 = authVersion < 2
-        chosenPhotoBytes?.fill(0)
-        chosenPhotoBytes = null
-        binding.authPasswordInput.setText("")
-        showPhotoAuthScreen()
-    }
-
     private fun updateIdentityStatus(message: Int, retry: Boolean = false) {
         identityStatusMessage = message
         identityRetryAvailable = retry
@@ -936,11 +921,6 @@ class MainActivity : AppCompatActivity() {
         val ready = identityNetworkLifecycle.isActive
         binding.identityStatusRow.visibility = if (ready) View.GONE else View.VISIBLE
         binding.identityStatus.setText(identityStatusMessage)
-        binding.btnRetryIdentity.text = if (identityStatusMessage == R.string.identity_verification_locked) {
-            "RESTORE ACCOUNT"
-        } else {
-            "RETRY"
-        }
         binding.btnRetryIdentity.visibility = if (identityRetryAvailable) View.VISIBLE else View.GONE
         renderComposer()
     }
@@ -1665,13 +1645,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindUI() {
-        binding.btnRetryIdentity.setOnClickListener {
-            if (identityStatusMessage == R.string.identity_verification_locked) {
-                reauthenticateLockedAccount()
-            } else {
-                retryIdentityConnection()
-            }
-        }
+        binding.btnRetryIdentity.setOnClickListener { retryIdentityConnection() }
         binding.messageInput.doAfterTextChanged { renderComposer() }
         binding.btnBack.setOnClickListener { showContactList() }
         binding.btnBackFromAddContact.setOnClickListener { showContactList() }

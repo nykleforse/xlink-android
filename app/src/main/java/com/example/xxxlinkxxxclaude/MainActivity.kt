@@ -1941,6 +1941,27 @@ class MainActivity : AppCompatActivity() {
             .take(16).joinToString("") { "%02X".format(it) }
     }
 
+    /**
+     * Photo+password authentication is an explicit account re-entry. Any
+     * previous migration lock belongs to the prior derived identity (or to a
+     * failed attempt) and must not poison the account being opened now.
+     * Message/account data is kept; only the four encrypted migration markers
+     * are discarded so migration/enrollment can be evaluated again.
+     */
+    private fun resetIdentityMigrationMetadataAfterAccountAuth() {
+        val editor = prefs.edit()
+        SecureIdentityMigrationStore.metadataKeys.forEach(editor::remove)
+        check(editor.commit()) { "identity migration reset was not persisted" }
+        identityMigrationJob?.cancel()
+        identityMigrationJob = null
+        identityMigrationRuntime = null
+        identityMigrationReady = false
+        identityPublicKeyPair = null
+        identityDecryptionKeyPairs = emptyList()
+        localIdBound = false
+        deactivateIdentityNetwork()
+    }
+
     /** Derive and store the account secret without sending photo or password to the server. */
     private fun loginWithPhotoAndPassword() {
         val password = binding.authPasswordInput.text?.toString().orEmpty()
@@ -1983,6 +2004,7 @@ class MainActivity : AppCompatActivity() {
                 .putString(KEY_V2_CRYPTO_SECRET, b64(cryptoSecret))
                 .putInt(KEY_AUTH_VERSION, 2)
                 .apply()
+            resetIdentityMigrationMetadataAfterAccountAuth()
             chosenPhotoBytes?.fill(0)
             chosenPhotoBytes = null
             migratingV1 = false

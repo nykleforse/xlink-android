@@ -660,7 +660,7 @@ class MainActivity : AppCompatActivity() {
         binding.outgoingCallScreen.visibility = View.GONE
         binding.activeCallScreen.visibility = View.GONE
         if (migratingV1) {
-            binding.photoAuthStatus.text = "Set an account password to continue\n(your existing account stays the same)"
+            binding.photoAuthStatus.text = "Enter a password to create this account\n(the password creates a new ID)"
             binding.btnChooseAuthPhoto.visibility = View.GONE
             binding.authPhotoChosen.visibility = View.GONE
         } else {
@@ -1901,8 +1901,10 @@ class MainActivity : AppCompatActivity() {
     /**
      * NEW USER FLOW: photo picked from device, password typed.
      * Both required. Cached in memory until [btnLoginWithPassword] is tapped.
-     * For an existing v1 user, [chosenPhotoBytes] stays null because we already
-     * have v1 secret in prefs — migration only needs the password.
+     * For an existing v1 install, [chosenPhotoBytes] stays null because the
+     * stored v1 photo secret is reused as the photo material. The password is
+     * still part of the new v2 account identity, so a different password must
+     * produce a different account ID.
      */
     @Volatile private var chosenPhotoBytes: ByteArray? = null
     /** True iff prefs hold v1 secret but no v2 — user must migrate by adding a password. */
@@ -1967,12 +1969,12 @@ class MainActivity : AppCompatActivity() {
                         requireNotNull(photo)
                     }
                     val master = identityKeyDeriver.pbkdf2(password.toByteArray(Charsets.UTF_8), salt, V2_PBKDF2_ITERS, 32)
-                    val accountId = if (migrate) {
-                        requireNotNull(prefs.getString(KEY_LOCAL_ID, null))
-                    } else {
-                        val localBytes = sha256("localid-v2:".toByteArray(Charsets.UTF_8) + master)
-                        localBytes.take(4).joinToString("") { "%02X".format(it) }
-                    }
+                    // The account identity is derived from the complete
+                    // photo+password material in every login path. In
+                    // particular, do not reuse the legacy localId here: the
+                    // same photo with a different password is a new account.
+                    val localBytes = sha256("localid-v2:".toByteArray(Charsets.UTF_8) + master)
+                    val accountId = localBytes.take(4).joinToString("") { "%02X".format(it) }
                     val crypto = sha256("crypto-v2:".toByteArray(Charsets.UTF_8) + master)
                     accountId to crypto
                 }

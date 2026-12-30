@@ -190,9 +190,20 @@ New features and fixes:
 - *New installations show a five-step onboarding guide with skip, back, next, and finish controls before account setup.*
 - *Signed-in users can reopen the onboarding guide from the account menu; its installation-level state survives logout.*
 
+Version v3.3.2
+
+- *APK signing lineage added from the legacy debug certificate to the production certificate, allowing upgrade over the existing v2.0.3 installation without uninstalling the app.*
+
 Version v3.3.1
 
 - *Android `versionCode` increased to `3006` so the release installs over v3.2.3-beta (`versionCode 3005`).*
+
+Version v3.3.3
+
+New features and fixes:
+
+- *The identity migration can recover after a previous conflict when the authoritative key is repaired, without permanently trapping the app in a locked state.*
+- *The same photo with a different password creates a separate account ID instead of reusing the previous identity.*
 
 Version v3.3
 

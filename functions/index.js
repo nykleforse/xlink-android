@@ -32,6 +32,7 @@ const db = getFirestore();
 const messaging = getMessaging();
 const auth = getAuth();
 const turnSharedSecret = defineSecret("TURN_SHARED_SECRET");
+const meteredApiKey = defineSecret("METERED_API_KEY");
 
 function isShortId(value) {
   return typeof value === "string" && /^[A-Z0-9]{4,32}$/.test(value);
@@ -216,6 +217,20 @@ const getTurnCredentialsHandler = createGetTurnCredentialsHandler({
   db,
   HttpsError,
   configProvider: () => {
+    if (process.env.TURN_PROVIDER === "metered") {
+      let apiKey = null;
+      try {
+        apiKey = meteredApiKey.value();
+      } catch (_) {
+        // Disabled by default. Do not reveal secret/config details to callers or logs.
+      }
+      return configFromEnvironment({
+        TURN_PROVIDER: "metered",
+        METERED_DOMAIN: process.env.METERED_DOMAIN,
+        METERED_API_KEY: apiKey,
+        METERED_REFRESH_TTL_SECONDS: process.env.METERED_REFRESH_TTL_SECONDS,
+      });
+    }
     let secret = null;
     try {
       secret = turnSharedSecret.value();
@@ -233,7 +248,7 @@ const getTurnCredentialsHandler = createGetTurnCredentialsHandler({
 
 exports.getTurnCredentials = onCall({
   region: "us-central1",
-  secrets: [turnSharedSecret],
+  secrets: [turnSharedSecret, meteredApiKey],
 }, getTurnCredentialsHandler);
 
 exports.upsertGroup = onCall({region: "us-central1"}, async (request) => {

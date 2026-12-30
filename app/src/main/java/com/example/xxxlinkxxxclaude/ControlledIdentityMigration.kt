@@ -64,17 +64,12 @@ internal class ControlledIdentityMigrationCoordinator(
     private val gateway: IdentityMigrationGateway,
     private val timestampMillis: () -> Long
 ) {
-    private var processLockState: IdentityMigrationState? = null
-
     suspend fun migrate(
         accountMaster: ByteArray?,
         localId: String,
         uid: String,
         legacyKeyPair: KeyPair
     ): ControlledIdentityMigrationResult {
-        processLockState?.let { state ->
-            return unavailable(state, IdentityMigrationOutcome.LOCKED)
-        }
         if (accountMaster == null || accountMaster.size != 32) {
             val metadata = try { store.peekMetadata() } catch (cause: Throwable) {
                 IdentityMigrationMetadataPeek.Corrupt(cause)
@@ -84,7 +79,6 @@ internal class ControlledIdentityMigrationCoordinator(
                 is IdentityMigrationMetadataPeek.Loaded ->
                     unavailable(metadata.state, IdentityMigrationOutcome.LOCKED)
                 is IdentityMigrationMetadataPeek.Corrupt -> {
-                    processLockState = IdentityMigrationState.LOCKED
                     unavailable(IdentityMigrationState.LOCKED, IdentityMigrationOutcome.LOCKED)
                 }
             }
@@ -110,28 +104,32 @@ internal class ControlledIdentityMigrationCoordinator(
             IdentityMigrationRecordLoad.Missing -> IdentityMigrationState.LEGACY_ACTIVE
             is IdentityMigrationRecordLoad.Loaded -> loaded.record.state
             is IdentityMigrationRecordLoad.Corrupt -> {
-                processLockState = IdentityMigrationState.LOCKED
                 return unavailable(IdentityMigrationState.LOCKED, IdentityMigrationOutcome.LOCKED)
             }
         }
-        if (state == IdentityMigrationState.LOCKED) {
-            return unavailable(state, IdentityMigrationOutcome.LOCKED)
-        }
+
+        // LOCKED is a durable diagnostic state, not a permanent process fuse.
+        // The server binding may have been repaired by the account's other
+        // device since the last attempt. Re-discover it below and converge
+        // normally when it is now the legacy or portable key. A foreign key
+        // still fails closed through lock() and is never overwritten.
+        val effectiveState = state.takeUnless { it == IdentityMigrationState.LOCKED }
+            ?: IdentityMigrationState.LEGACY_ACTIVE
 
         val discovered = try {
             gateway.discover(localId)
         } catch (_: Throwable) {
-            return unavailable(state, IdentityMigrationOutcome.RETRY)
+            return unavailable(effectiveState, IdentityMigrationOutcome.RETRY)
         }
         val serverKey = (discovered as? DiscoveredIdentityBinding.PublicKey)?.x509Encoded
         val serverIsLegacy = serverKey?.contentEquals(legacyKeyPair.public.encoded) == true
         val serverIsPortable = serverKey?.contentEquals(portableMaterial.canonicalX509) == true
         if (discovered == DiscoveredIdentityBinding.Malformed ||
             (serverKey != null && !serverIsLegacy && !serverIsPortable) ||
-            (state in setOf(IdentityMigrationState.DUAL_BOUND, IdentityMigrationState.PORTABLE_ACTIVE) &&
+            (effectiveState in setOf(IdentityMigrationState.DUAL_BOUND, IdentityMigrationState.PORTABLE_ACTIVE) &&
                 !serverIsPortable)
         ) {
-            return lock(baseRecord, accountMaster, state)
+            return lock(baseRecord, accountMaster, effectiveState)
         }
 
         if (serverIsPortable) {
@@ -144,13 +142,13 @@ internal class ControlledIdentityMigrationCoordinator(
                 previousKeyPair = null
             )
             val registered = try { gateway.bind(sameKeyRequest) } catch (_: Throwable) { false }
-            if (!registered) return unavailable(state)
-            return convergePortable(baseRecord, accountMaster, state)
+            if (!registered) return unavailable(effectiveState)
+            return convergePortable(baseRecord, accountMaster, effectiveState)
         }
 
         val pending = baseRecord.copy(state = IdentityMigrationState.DUAL_PROOF_PENDING)
         if (!safeSave(pending, accountMaster)) {
-            return unavailable(state, IdentityMigrationOutcome.RETRY)
+            return unavailable(effectiveState, IdentityMigrationOutcome.RETRY)
         }
         val request = createBindLocalIdRotationRequest(
             localId = localId,
@@ -230,9 +228,7 @@ internal class ControlledIdentityMigrationCoordinator(
         accountMaster: ByteArray,
         durableState: IdentityMigrationState
     ): ControlledIdentityMigrationResult {
-        processLockState = durableState
         return if (safeSave(base.copy(state = IdentityMigrationState.LOCKED), accountMaster)) {
-            processLockState = IdentityMigrationState.LOCKED
             unavailable(IdentityMigrationState.LOCKED, IdentityMigrationOutcome.LOCKED)
         } else {
             unavailable(durableState, IdentityMigrationOutcome.LOCKED)
@@ -277,9 +273,6 @@ internal class ControlledIdentityMigrationCoordinator(
         localId: String,
         legacyKeyPair: KeyPair
     ): ControlledIdentityMigrationResult {
-        processLockState?.let { state ->
-            return unavailable(state, IdentityMigrationOutcome.LOCKED)
-        }
         if (accountMaster.size != 32) {
             return unavailable(IdentityMigrationState.LOCKED, IdentityMigrationOutcome.LOCKED)
         }

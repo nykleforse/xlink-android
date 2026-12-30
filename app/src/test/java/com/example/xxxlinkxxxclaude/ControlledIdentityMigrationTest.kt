@@ -161,6 +161,23 @@ class ControlledIdentityMigrationTest {
     }
 
     @Test
+    fun durableLockedStateRechecksAndRecoversWhenBindingIsRepaired() = runBlocking {
+        val store = FakeStore(record = record(IdentityMigrationState.LOCKED))
+        val gateway = FakeGateway(DiscoveredIdentityBinding.PublicKey(portableX509))
+
+        val result = coordinator(store, gateway).migrate(master, "LOCAL001", "uid", legacy)
+
+        assertEquals(IdentityMigrationOutcome.STABLE, result.outcome)
+        assertEquals(IdentityKeySelection.PORTABLE, result.keySelection)
+        assertEquals(1, gateway.discoveries)
+        assertEquals(1, gateway.requests.size)
+        assertEquals(
+            listOf(IdentityMigrationState.DUAL_BOUND, IdentityMigrationState.PORTABLE_ACTIVE),
+            store.savedStates
+        )
+    }
+
+    @Test
     fun pendingCommitFalseOrThrowPreventsCallableAndBlocksLegacyFallback() = runBlocking {
         listOf(FakeStore(failSave = 1), FakeStore(throwSave = 1)).forEach { store ->
             val gateway = FakeGateway(DiscoveredIdentityBinding.PublicKey(legacy.public.encoded))
@@ -387,7 +404,7 @@ class ControlledIdentityMigrationTest {
     }
 
     @Test
-    fun failedDurableLockNeverClaimsLockedStateAndCoordinatorStaysUnavailable() = runBlocking {
+    fun failedLockSaveRemainsFailClosedButCanRetryAuthoritativeDiscovery() = runBlocking {
         listOf(
             FakeStore(record(IdentityMigrationState.LEGACY_ACTIVE), failSave = 1),
             FakeStore(record(IdentityMigrationState.LEGACY_ACTIVE), throwSave = 1)
@@ -401,9 +418,9 @@ class ControlledIdentityMigrationTest {
             assertEquals(IdentityMigrationState.LEGACY_ACTIVE, store.record?.state)
 
             val second = coordinator.migrate(master, "LOCAL001", "uid", legacy)
-            assertEquals(IdentityMigrationState.LEGACY_ACTIVE, second.state)
+            assertEquals(IdentityMigrationState.LOCKED, second.state)
             assertEquals(IdentityKeySelection.UNAVAILABLE, second.keySelection)
-            assertEquals(1, gateway.discoveries)
+            assertEquals(2, gateway.discoveries)
         }
     }
 
@@ -525,7 +542,7 @@ class ControlledIdentityMigrationTest {
     }
 
     private class FakeGateway(
-        private val binding: DiscoveredIdentityBinding,
+        var binding: DiscoveredIdentityBinding,
         private val bindResult: Boolean = true,
         private val claimResult: Boolean? = true,
         private val throwBind: Boolean = false,

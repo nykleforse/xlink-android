@@ -41,8 +41,23 @@ function normalizedTtl(raw) {
     value : null;
 }
 
+function normalizedMeteredDomain(raw) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 255) return null;
+  const value = raw.trim().toLowerCase();
+  return /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\.metered\.live$/.test(value) ? value : null;
+}
+
 function configFromEnvironment(environment) {
   const env = environment || {};
+  if (env.TURN_PROVIDER === "metered") {
+    const domain = normalizedMeteredDomain(env.METERED_DOMAIN);
+    const apiKey = typeof env.METERED_API_KEY === "string" ? env.METERED_API_KEY.trim() : "";
+    const refreshTtlSeconds = env.METERED_REFRESH_TTL_SECONDS == null ||
+      env.METERED_REFRESH_TTL_SECONDS === "" ? 3000 :
+      normalizedTtl(env.METERED_REFRESH_TTL_SECONDS);
+    if (!domain || apiKey.length < 8 || apiKey.length > 512) return null;
+    return {provider: "metered", domain, apiKey, refreshTtlSeconds};
+  }
   if (env.TURN_PROVIDER !== "coturn-rest") return null;
   const urls = normalizedUrls(env.TURN_URLS);
   const secret = env.TURN_SHARED_SECRET;
@@ -83,7 +98,59 @@ class CoturnRestCredentialIssuer {
   }
 }
 
-function credentialIssuerFor(config, randomBytes = crypto.randomBytes) {
+class MeteredCredentialIssuer {
+  constructor({domain, apiKey, refreshTtlSeconds = 3000, fetchImpl = globalThis.fetch}) {
+    if (!normalizedMeteredDomain(domain) || typeof apiKey !== "string" ||
+        apiKey.trim().length < 8 || apiKey.trim().length > 512 ||
+        !Number.isInteger(refreshTtlSeconds) || refreshTtlSeconds < MIN_TTL_SECONDS ||
+        refreshTtlSeconds > MAX_TTL_SECONDS || typeof fetchImpl !== "function") {
+      throw new TypeError("Invalid Metered credential provider configuration");
+    }
+    this.domain = normalizedMeteredDomain(domain);
+    this.apiKey = apiKey.trim();
+    this.refreshTtlSeconds = refreshTtlSeconds;
+    this.fetchImpl = fetchImpl;
+  }
+
+  async issue(nowMillis = Date.now()) {
+    if (!Number.isFinite(nowMillis) || nowMillis < 0) throw new TypeError("Invalid current time");
+    const url = `https://${this.domain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(this.apiKey)}`;
+    const response = await this.fetchImpl(url, {method: "GET", headers: {Accept: "application/json"}});
+    if (!response || !response.ok) throw new Error("Metered TURN credentials unavailable");
+    const payload = await response.json();
+    if (!Array.isArray(payload)) throw new Error("Invalid Metered TURN response");
+
+    const urls = [];
+    let username = "";
+    let credential = "";
+    for (const entry of payload) {
+      if (!entry || typeof entry !== "object") continue;
+      const entryUrls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+      for (const entryUrl of entryUrls) {
+        if (typeof entryUrl !== "string" || !/^turns?:/i.test(entryUrl)) continue;
+        if (!urls.includes(entryUrl)) urls.push(entryUrl);
+        if (!username && typeof entry.username === "string") username = entry.username;
+        if (!credential && typeof entry.credential === "string") credential = entry.credential;
+      }
+    }
+    if (urls.length === 0 || urls.length > MAX_TURN_URLS || !username || !credential) {
+      throw new Error("Invalid Metered TURN response");
+    }
+    return {
+      urls,
+      username,
+      credential,
+      // Android uses this as a refresh hint; Metered credential lifetime is managed
+      // separately and must not be allowed to expire during a long call.
+      expiresAt: nowMillis + this.refreshTtlSeconds * 1000,
+    };
+  }
+}
+
+function credentialIssuerFor(config, randomBytes = crypto.randomBytes, fetchImpl = globalThis.fetch) {
+  if (config && config.provider === "metered" && config.domain && config.apiKey) {
+    return new MeteredCredentialIssuer({...config, fetchImpl});
+  }
   if (!config || config.provider !== "coturn-rest") {
     throw new TypeError("Unsupported TURN credential provider");
   }
@@ -157,7 +224,7 @@ function createGetTurnCredentialsHandler({
     });
 
     try {
-      return credentialIssuerFor(config, randomBytes).issue(now);
+      return await credentialIssuerFor(config, randomBytes).issue(now);
     } catch (_) {
       throw new HttpsError("internal", "TURN credentials unavailable");
     }
@@ -168,6 +235,7 @@ module.exports = {
   DEFAULT_TTL_SECONDS,
   MAX_REQUESTS_PER_WINDOW,
   CoturnRestCredentialIssuer,
+  MeteredCredentialIssuer,
   configFromEnvironment,
   credentialIssuerFor,
   createGetTurnCredentialsHandler,

@@ -18,7 +18,8 @@ const {
 } = require("../retention-cleanup");
 const {
   CoturnRestCredentialIssuer, DEFAULT_TTL_SECONDS, MAX_REQUESTS_PER_WINDOW,
-  configFromEnvironment, createGetTurnCredentialsHandler, credentialIssuerFor, rateLimitDecision,
+  MeteredCredentialIssuer, configFromEnvironment, createGetTurnCredentialsHandler,
+  credentialIssuerFor, rateLimitDecision,
 } = require("../turn-credentials");
 const {notifyMessageCreated} = require("../index");
 
@@ -372,6 +373,63 @@ test("coturn REST issuer returns expiring opaque HMAC credentials without identi
   }), /Invalid TURN credential provider configuration/);
   assert.throws(() => credentialIssuerFor({provider: "metered"}),
       /Unsupported TURN credential provider/);
+});
+
+test("Metered configuration requires a bounded app domain and credential API key", () => {
+  assert.deepEqual(configFromEnvironment({
+    TURN_PROVIDER: "metered",
+    METERED_DOMAIN: "xxxlinkxxx.metered.live",
+    METERED_API_KEY: "metered-api-key",
+  }), {
+    provider: "metered",
+    domain: "xxxlinkxxx.metered.live",
+    apiKey: "metered-api-key",
+    refreshTtlSeconds: 3000,
+  });
+  assert.equal(configFromEnvironment({
+    TURN_PROVIDER: "metered",
+    METERED_DOMAIN: "https://xxxlinkxxx.metered.live",
+    METERED_API_KEY: "metered-api-key",
+  }), null);
+  assert.equal(configFromEnvironment({
+    TURN_PROVIDER: "metered",
+    METERED_DOMAIN: "xxxlinkxxx.metered.live",
+    METERED_API_KEY: "short",
+  }), null);
+});
+
+test("Metered issuer maps the complete TURN array and keeps the API key out of the result", async () => {
+  let requestedUrl = null;
+  const issuer = new MeteredCredentialIssuer({
+    domain: "xxxlinkxxx.metered.live",
+    apiKey: "metered-secret-key",
+    fetchImpl: async (url) => {
+      requestedUrl = url;
+      return {
+        ok: true,
+        json: async () => [
+          {urls: "stun:stun.relay.metered.ca:80"},
+          {urls: "turn:global.relay.metered.ca:80", username: "user", credential: "pass"},
+          {urls: "turn:global.relay.metered.ca:80?transport=tcp", username: "user", credential: "pass"},
+          {urls: "turns:global.relay.metered.ca:443?transport=tcp", username: "user", credential: "pass"},
+        ],
+      };
+    },
+  });
+  const result = await issuer.issue(1_700_000_000_000);
+  assert.equal(requestedUrl,
+      "https://xxxlinkxxx.metered.live/api/v1/turn/credentials?apiKey=metered-secret-key");
+  assert.deepEqual(result, {
+    urls: [
+      "turn:global.relay.metered.ca:80",
+      "turn:global.relay.metered.ca:80?transport=tcp",
+      "turns:global.relay.metered.ca:443?transport=tcp",
+    ],
+    username: "user",
+    credential: "pass",
+    expiresAt: 1_700_003_000_000,
+  });
+  assert.equal(JSON.stringify(result).includes("metered-secret-key"), false);
 });
 
 test("TURN rate limit is per uid window and gives bounded retry delay", () => {

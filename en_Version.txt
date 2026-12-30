@@ -1,5 +1,10 @@
 ﻿Version 1.06.05.26
 
+Version 3.3.11
+
+- *Fixed WebRTC audio-track setup so an already-enabled microphone track is accepted instead of aborting the call before SDP offer creation.*
+- *Added regression coverage for idempotent media-track enablement.*
+
 What the messenger can do now:
 
 - Photo-based account creation and restoration.

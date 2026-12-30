@@ -329,6 +329,7 @@ class MainActivity : AppCompatActivity() {
     private var identityMigrationRuntime: IdentityMigrationRuntime? = null
     private var identityMigrationJob: Job? = null
     private val processedCandidateIds: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
+    private val pendingRemoteIceCandidates = linkedMapOf<String, IceCandidate>()
     @Volatile private var currentSessionId: String? = null
     @Volatile private var pendingCallSetupOwnerId: String? = null
     private val dismissedIncomingSessions = mutableSetOf<String>()
@@ -1812,7 +1813,7 @@ class MainActivity : AppCompatActivity() {
             accept()
         }
         binding.btnAcceptIncoming.setOnClickListener {
-            acceptPendingIncoming()
+            acceptPendingIncoming(VideoCallMediaMode.AUDIO)
         }
         binding.btnAcceptIncomingVideo.setOnClickListener {
             acceptPendingIncoming(VideoCallMediaMode.VIDEO)
@@ -3341,6 +3342,7 @@ class MainActivity : AppCompatActivity() {
             { ownerIsValid(owner, callOwnerId()) }, { failCallSetup(owner) }
         ) {
             override fun descriptionSet() {
+                applyPendingRemoteIceCandidates()
                 peerConnection.createAnswer(object : CallSetupSdpObserver(
                     { ownerIsValid(owner, callOwnerId()) }, { failCallSetup(owner) }
                 ) {
@@ -3452,9 +3454,10 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     override fun descriptionSet() {
                         updateDebugStatus("remote answer set")
+                        applyPendingRemoteIceCandidates()
                         runOnUiThread { if (ownerIsValid(callbackOwner, callOwnerId())) showActiveCallScreen() }
-                        if (!ownerIsValid(callbackOwner, callOwnerId())) return
-                        startAudio()
+                        // Audio starts only from onConnectionChange(CONNECTED), so an
+                        // accepted SDP answer cannot masquerade as a live media path.
                     }
 
                 }, SessionDescription(SessionDescription.Type.ANSWER, ans))
@@ -8216,7 +8219,12 @@ class MainActivity : AppCompatActivity() {
             resources.onInputRelease(source::dispose)
             val track = peerFactory.createAudioTrack("audio-$localId", source)
             resources.onOutputRelease(track::dispose)
-            check(track.setEnabled(!micMuted)) { "Could not enable WebRTC audio" }
+            val requestedEnabled = !micMuted
+            val wasEnabled = track.enabled()
+            val setterResult = track.setEnabled(requestedEnabled)
+            check(trackHasRequestedState(wasEnabled, requestedEnabled, setterResult)) {
+                "Could not enable WebRTC audio"
+            }
             checkNotNull(peerConnection.addTrack(track, listOf("stream-$localId"))) {
                 "Could not attach WebRTC audio"
             }
@@ -8231,7 +8239,12 @@ class MainActivity : AppCompatActivity() {
         try {
             val track = checkNotNull(localWebRtcAudioTrack) { "WebRTC audio track is unavailable" }
             configureAudioForCall()
-            check(track.setEnabled(!micMuted)) { "Could not enable WebRTC audio" }
+            val requestedEnabled = !micMuted
+            val wasEnabled = track.enabled()
+            val setterResult = track.setEnabled(requestedEnabled)
+            check(trackHasRequestedState(wasEnabled, requestedEnabled, setterResult)) {
+                "Could not enable WebRTC audio"
+            }
             recording = true
             cancelCallTimeout()
             updateDebugStatus("webrtc audio ${currentVoiceMode.label}")
@@ -8453,7 +8466,13 @@ class MainActivity : AppCompatActivity() {
                     val candidate = map["candidate"] as String? ?: return@forEach
                     Log.d(LOG_TAG, "remote candidate ${candidateType(candidate)} mid=$sdpMid")
                     val cand = IceCandidate(sdpMid, sdpMLineIndex, candidate)
-                    if (!callPeerDisposed) peerConnection.addIceCandidate(cand)
+                    if (peerConnection.remoteDescription == null) {
+                        synchronized(pendingRemoteIceCandidates) {
+                            pendingRemoteIceCandidates[document.id] = cand
+                        }
+                    } else if (!callPeerDisposed) {
+                        peerConnection.addIceCandidate(cand)
+                    }
                 }
         }
         addListener(listener)
@@ -8461,6 +8480,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun candidateType(candidate: String): String =
         candidate.substringAfter(" typ ", "unknown").substringBefore(' ')
+
+    private fun applyPendingRemoteIceCandidates() {
+        val pending = synchronized(pendingRemoteIceCandidates) {
+            pendingRemoteIceCandidates.values.toList().also { pendingRemoteIceCandidates.clear() }
+        }
+        if (callPeerDisposed) return
+        pending.forEach(peerConnection::addIceCandidate)
+    }
 
     private fun firestoreOrWarn(): FirebaseFirestore? {
         val firestore = db
@@ -8610,6 +8637,7 @@ class MainActivity : AppCompatActivity() {
         voiceSession.close()
         voiceSession = VoiceSession()
         processedCandidateIds.clear()
+        synchronized(pendingRemoteIceCandidates) { pendingRemoteIceCandidates.clear() }
         answerProcessed = false
         offerProcessed = false
         micMuted = false

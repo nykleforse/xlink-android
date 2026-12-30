@@ -352,7 +352,11 @@ internal suspend fun retryOutstandingIceAnswer(
 internal fun hasNewIceCandidates(previous: String, candidate: String, requireRelay: Boolean = false): Boolean {
     val newIce = candidate.iceCredentials()
     return newIce.isNotEmpty() && newIce != previous.iceCredentials() &&
-        candidate.lineSequence().any { it.startsWith("a=candidate:") && (!requireRelay || " typ relay" in it) }
+        candidate.lineSequence().any { it.startsWith("a=candidate:") &&
+            (!requireRelay || it.iceCandidateType() == "relay") }
 }
+
+private fun String.iceCandidateType(): String =
+    substringAfter(" typ ", "unknown").substringBefore(' ').lowercase()
 
 private fun String.iceCredentials() = lineSequence().filter { it.startsWith("a=ice-ufrag:") }.toSet()

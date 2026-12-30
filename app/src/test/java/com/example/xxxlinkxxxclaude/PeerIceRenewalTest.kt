@@ -8,6 +8,16 @@ import org.junit.Test
 
 class PeerIceRenewalTest {
     @Test
+    fun relayRequiredRestartRejectsHostCandidateWithRelayTextInExtensions() {
+        val previous = "a=ice-ufrag:old\r\n"
+        val candidate = "a=ice-ufrag:new\r\n" +
+            "a=candidate:1 1 UDP 1 192.0.2.1 37800 typ host label typ relay fallback\r\n"
+
+        assertFalse("A host candidate must not satisfy the relay requirement",
+            hasNewIceCandidates(previous, candidate, requireRelay = true))
+    }
+
+    @Test
     fun sameGenerationRetriesUntilItsAnswerIsPublished() = runBlocking {
         var attempts = 0
         val waits = mutableListOf<Long>()

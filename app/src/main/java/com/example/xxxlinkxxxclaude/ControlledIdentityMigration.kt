@@ -104,7 +104,12 @@ internal class ControlledIdentityMigrationCoordinator(
             IdentityMigrationRecordLoad.Missing -> IdentityMigrationState.LEGACY_ACTIVE
             is IdentityMigrationRecordLoad.Loaded -> loaded.record.state
             is IdentityMigrationRecordLoad.Corrupt -> {
-                return unavailable(IdentityMigrationState.LOCKED, IdentityMigrationOutcome.LOCKED)
+                // A damaged local migration envelope must not become a
+                // permanent lock. The accountMaster and derived keys are the
+                // recovery material; rebuild the migration record after the
+                // normal server-key ownership checks below. A foreign server
+                // key still fails closed through lock().
+                IdentityMigrationState.LEGACY_ACTIVE
             }
         }
 

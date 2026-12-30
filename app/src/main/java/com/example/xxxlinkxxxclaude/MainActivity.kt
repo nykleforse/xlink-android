@@ -1658,6 +1658,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindUI() {
+        binding.tvAppVersion.text = "v${BuildConfig.VERSION_NAME}"
         binding.btnRetryIdentity.setOnClickListener { retryIdentityConnection() }
         binding.messageInput.doAfterTextChanged { renderComposer() }
         binding.btnBack.setOnClickListener { showContactList() }

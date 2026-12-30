@@ -79,7 +79,6 @@
     <string name="call_mic">Mic</string>
     <string name="call_speaker">Speaker</string>
     <string name="video_call_contact">Start video call</string>
-    <string name="video_call_short">Video</string>
     <string name="call_camera">Camera</string>
     <string name="call_camera_off">Camera off</string>
     <string name="call_switch_camera">Switch camera</string>

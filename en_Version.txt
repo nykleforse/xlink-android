@@ -38,6 +38,11 @@ What the messenger can do now:
 
 Version 1.11.05.26
 
+Version 3.3.10
+
+- Fixed the production in-app update release contract by publishing the signed manifest with the required `x-link-update.json.sig` asset name.
+- Added a strict neutral video-call icon button and system connectivity indicator states.
+
 New features:
 
 - *Logout button for returning from the current photo account to photo login.*

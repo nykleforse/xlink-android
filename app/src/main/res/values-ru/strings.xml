@@ -1,4 +1,7 @@
 <resources>
+    <string name="connection_online">В сети</string>
+    <string name="connection_syncing">Обновляет данные</string>
+    <string name="connection_offline">Не в сети</string>
     <string name="identity_verification_unavailable">Проверка личности временно недоступна. Нажмите «Повторить».</string>
     <string name="onboarding_menu">Как пользоваться X-link</string>
     <string name="onboarding_progress">%1$d из %2$d</string>

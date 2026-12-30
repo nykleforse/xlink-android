@@ -167,14 +167,27 @@
                 android:orientation="horizontal">
 
                 <TextView
-                    android:layout_width="0dp"
+                    android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="4dp"
-                    android:layout_weight="1"
                     android:fontFamily="sans-serif-medium"
                     android:text="@string/chat_list_title"
                     android:textColor="@color/text_primary"
                     android:textSize="30sp" />
+
+                <View
+                    android:id="@+id/chatConnectionIndicator"
+                    android:layout_width="12dp"
+                    android:layout_height="12dp"
+                    android:layout_marginStart="10dp"
+                    android:layout_marginEnd="12dp"
+                    android:background="@drawable/bg_connection_indicator"
+                    android:contentDescription="@string/connection_offline" />
+
+                <View
+                    android:layout_width="0dp"
+                    android:layout_height="1dp"
+                    android:layout_weight="1" />
 
                 <TextView
                     android:id="@+id/tvUnreadCount"
@@ -446,10 +459,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:contentDescription="@string/video_call_contact"
-                    android:minWidth="0dp"
-                    android:text="@string/video_call_short"
-                    android:paddingStart="8dp"
-                    android:paddingEnd="8dp" />
+                    app:drawableStartCompat="@drawable/ic_video_call_24" />
             </LinearLayout>
 
 

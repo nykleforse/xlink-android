@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <color name="status_green">#8BD8A5</color>
+    <color name="status_blue">#66CAE9</color>
+    <color name="status_red">#FF9DA7</color>
     <color name="oled_black">#000000</color>
     <color name="background_main">#0C1014</color>
     <color name="surface_card">#171D24</color>

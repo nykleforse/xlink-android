@@ -12,9 +12,14 @@ import android.content.IntentFilter
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.PackageInstaller
+import android.content.res.ColorStateList
 import android.media.*
 import android.media.AudioTrack
 import android.net.Uri
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Bundle
 import android.util.Base64
@@ -287,6 +292,10 @@ class MainActivity : AppCompatActivity() {
     private var identityStatusMessage = R.string.identity_connecting
     private var identityRetryAvailable = false
     private var identityMigrationRetryCount = 0
+    @Volatile private var dataSyncActive = false
+    @Volatile private var internetAvailable = false
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var currentVoiceMode = VoiceMode.COMFY
 
     // ── Reply-to state ────────────────────────────────────────────────────────
@@ -464,6 +473,7 @@ class MainActivity : AppCompatActivity() {
 
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        startConnectivityMonitoring()
         createNotificationChannel()
         savedInstanceState?.let {
             pendingNotification.restore(PendingNotificationNavigation.Snapshot(
@@ -916,7 +926,80 @@ class MainActivity : AppCompatActivity() {
     private fun updateIdentityStatus(message: Int, retry: Boolean = false) {
         identityStatusMessage = message
         identityRetryAvailable = retry
+        dataSyncActive = !retry && message == R.string.identity_connecting
         renderIdentityStatus()
+        renderConnectionIndicator()
+    }
+
+    private fun renderConnectionIndicator() {
+        if (!::binding.isInitialized) return
+        val syncing = dataSyncActive
+        val color = when {
+            !internetAvailable -> R.color.status_red
+            syncing -> R.color.status_blue
+            identityNetworkLifecycle.isActive -> R.color.status_green
+            else -> R.color.status_red
+        }
+        val description = when {
+            !internetAvailable -> R.string.connection_offline
+            syncing -> R.string.connection_syncing
+            identityNetworkLifecycle.isActive -> R.string.connection_online
+            else -> R.string.connection_offline
+        }
+        binding.chatConnectionIndicator.backgroundTintList = ColorStateList.valueOf(
+            ContextCompat.getColor(this, color)
+        )
+        binding.chatConnectionIndicator.contentDescription = getString(description)
+    }
+
+    private fun setDataSyncActive(active: Boolean) {
+        dataSyncActive = active
+        if (::binding.isInitialized) runOnUiThread { renderConnectionIndicator() }
+    }
+
+    private fun updateInternetAvailability() {
+        val manager = connectivityManager ?: return
+        val network = manager.activeNetwork
+        val capabilities = network?.let(manager::getNetworkCapabilities)
+        internetAvailable = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        if (::binding.isInitialized) runOnUiThread { renderConnectionIndicator() }
+    }
+
+    private fun startConnectivityMonitoring() {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        connectivityManager = manager
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = updateInternetAvailability()
+            override fun onLost(network: Network) = updateInternetAvailability()
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
+                updateInternetAvailability()
+        }
+        networkCallback = callback
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                manager.registerDefaultNetworkCallback(callback)
+            } else {
+                manager.registerNetworkCallback(
+                    NetworkRequest.Builder()
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .build(),
+                    callback
+                )
+            }
+        }
+            .onFailure { Log.w(TAG, "Connectivity monitoring unavailable", it) }
+        updateInternetAvailability()
+    }
+
+    private fun stopConnectivityMonitoring() {
+        val manager = connectivityManager
+        val callback = networkCallback
+        if (manager != null && callback != null) {
+            runCatching { manager.unregisterNetworkCallback(callback) }
+        }
+        networkCallback = null
+        connectivityManager = null
     }
 
     private fun renderIdentityStatus() {
@@ -1072,6 +1155,7 @@ class MainActivity : AppCompatActivity() {
         startMessagePolling()
         resumeAllGroupListeners()
         renderIdentityStatus()
+        renderConnectionIndicator()
         drainNotificationNavigation()
     }
 
@@ -1093,6 +1177,7 @@ class MainActivity : AppCompatActivity() {
         composerState.reset()
         composerFeedback = null
         renderComposer()
+        renderConnectionIndicator()
         synchronized(cloudMessageSyncLock) {
             cloudMessageSyncJob?.cancel()
             cloudMessageSyncJob = null
@@ -1659,6 +1744,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindUI() {
         binding.tvAppVersion.text = "v${BuildConfig.VERSION_NAME}"
+        renderConnectionIndicator()
         binding.btnRetryIdentity.setOnClickListener { retryIdentityConnection() }
         binding.messageInput.doAfterTextChanged { renderComposer() }
         binding.btnBack.setOnClickListener { showContactList() }
@@ -3635,6 +3721,7 @@ class MainActivity : AppCompatActivity() {
                 ?: InboxReconciliation<DocumentSnapshot>(60_000L, 5 * 60_000L)
                     .also { cloudInboxProgress = it }
             val job = ioScope.launch {
+                setDataSyncActive(true)
                 val now = android.os.SystemClock.elapsedRealtime()
                 val full = progress.fullPageDue(now)
                 val floor = if (full) null else progress.incrementalFloor(now) ?: return@launch
@@ -3681,6 +3768,7 @@ class MainActivity : AppCompatActivity() {
                 synchronized(cloudMessageSyncLock) {
                     if (cloudMessageSyncJob === job) cloudMessageSyncJob = null
                 }
+                setDataSyncActive(false)
             }
         }
     }
@@ -8570,6 +8658,7 @@ class MainActivity : AppCompatActivity() {
             .onFailure { Log.w(LOG_TAG, "Audio service receiver cleanup failed", it) }
         unregisterReceiver(tokenRefreshReceiver)
         cancelUpdateOperation()
+        stopConnectivityMonitoring()
         pendingBackupSecret?.fill(0)
         pendingBackupSecret = null
         pendingRestoreUri = null

@@ -1,5 +1,8 @@
 <resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
     <string name="app_name">X-link</string>
+    <string name="connection_online">Online</string>
+    <string name="connection_syncing">Updating data</string>
+    <string name="connection_offline">Offline</string>
     <string name="missing_firebase_config">Missing Firebase config</string>
     <string name="identity_verification_unavailable_retrying">Identity verification unavailable. Retrying…</string>
     <string name="identity_verification_unavailable">Identity verification is temporarily unavailable. Tap Retry to try again.</string>

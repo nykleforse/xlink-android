@@ -35,8 +35,8 @@ android {
         applicationId = "com.example.xxxlinkxxx"
         minSdk = 23
         targetSdk = 34
-        versionCode = 3011
-        versionName = "3.3.6"
+        versionCode = 3014
+        versionName = "3.3.9"
         buildConfigField("String", "UPDATE_MANIFEST_PUBLIC_KEY_B64", "\"$updateManifestPublicKeyB64\"")
 
         ndk {
